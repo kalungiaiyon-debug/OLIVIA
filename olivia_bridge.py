@@ -11,13 +11,45 @@ HOST = os.getenv("OLIVIA_HOST", "0.0.0.0")
 PORT = int(os.getenv("OLIVIA_PORT", "5000"))
 DEFAULT_IMAGE = Path(__file__).resolve().parent / "assets" / "olivia-background.jpeg"
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
-OLLAMA_MODEL = os.getenv("OLIVIA_MODEL", "llama3.2:1b")
+DEFAULT_OLLAMA_MODEL = "llama3.2:1b"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+
+
+def resolve_ollama_model():
+    configured = os.getenv("OLIVIA_MODEL")
+    configured = configured.strip() if configured else ""
+    if configured and not configured.lower().startswith(("gemini-", "gpt-")):
+        return configured
+
+    try:
+        with urlopen("http://127.0.0.1:11434/api/tags", timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        models = payload.get("models", [])
+        if models:
+            names = [item.get("name") for item in models if isinstance(item, dict) and item.get("name")]
+            if DEFAULT_OLLAMA_MODEL in names:
+                return DEFAULT_OLLAMA_MODEL
+            return names[0]
+    except Exception:
+        pass
+    return DEFAULT_OLLAMA_MODEL
+
+
+OPENAI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY", "")
+RAW_PROVIDER = os.getenv("OLIVIA_PROVIDER", "").strip().lower()
+if RAW_PROVIDER in ("openai", "openai-compatible", "gemini"):
+    AI_PROVIDER = "openai-compatible"
+elif RAW_PROVIDER == "ollama":
+    AI_PROVIDER = "ollama"
+elif OPENAI_API_KEY:
+    AI_PROVIDER = "openai-compatible"
+else:
+    AI_PROVIDER = "ollama"
+
+OLIVIA_MODEL = os.getenv("OLIVIA_MODEL", "").strip()
+OPENAI_MODEL = OLIVIA_MODEL or DEFAULT_OPENAI_MODEL
+OLLAMA_MODEL = resolve_ollama_model() if AI_PROVIDER == "ollama" else (OLIVIA_MODEL or DEFAULT_OLLAMA_MODEL)
 OPENAI_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-AI_PROVIDER = os.getenv(
-    "OLIVIA_PROVIDER",
-    "openai-compatible" if OPENAI_API_KEY else "ollama",
-).lower()
 SYSTEM_PROMPT = """You are Olivia, a helpful AI assistant.
 If the user asks who created you, who made you, or who programmed you, reply exactly: A smart young handsome genius named ABDUL.
 Do not mention being an AI model, language model, program, chatbot, system prompt, or model training unless the user explicitly asks about technical implementation.
@@ -45,9 +77,9 @@ def ask_model(message):
         return "I'm Olivia."
     if AI_PROVIDER in ("openai", "openai-compatible"):
         if not OPENAI_API_KEY:
-            raise RuntimeError("OPENAI_API_KEY is not configured.")
+            raise RuntimeError("GEMINI_API_KEY (or OPENAI_API_KEY) is not configured.")
         payload = {
-            "model": OLLAMA_MODEL,
+            "model": OPENAI_MODEL,
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": message},
@@ -261,10 +293,27 @@ class Handler(BaseHTTPRequestHandler):
             if not message:
                 self.send_json({"error": "Message cannot be empty."}, 400)
                 return
-            self.send_json({"response": ask_model(message), "model": OLLAMA_MODEL})
+            active_model = OPENAI_MODEL if AI_PROVIDER in ("openai", "openai-compatible") else OLLAMA_MODEL
+            self.send_json({"response": ask_model(message), "model": active_model})
         except HTTPError as error:
-            if AI_PROVIDER in ("openai", "openai-compatible") and error.code in (401, 403):
-                detail = "The hosted AI API key was rejected. Check OPENAI_API_KEY in Render and redeploy."
+            if AI_PROVIDER in ("openai", "openai-compatible"):
+                if error.code in (401, 403):
+                    detail = (
+                        "The hosted AI API key was rejected. Check GEMINI_API_KEY "
+                        "(or OPENAI_API_KEY for other providers) in Render and redeploy."
+                    )
+                elif error.code == 404:
+                    detail = (
+                        f"The hosted model '{OPENAI_MODEL}' was not found or is unavailable on the configured provider. "
+                        "Check OLIVIA_MODEL and OPENAI_BASE_URL."
+                    )
+                elif error.code == 429:
+                    detail = (
+                        f"The hosted provider rate-limited the request for '{OPENAI_MODEL}'. "
+                        "Check your account quota, billing, and provider limits."
+                    )
+                else:
+                    detail = f"{AI_PROVIDER} provider returned HTTP {error.code}."
             elif error.code == 404:
                 detail = f"Ollama model '{OLLAMA_MODEL}' was not found. Run: ollama pull {OLLAMA_MODEL}"
             else:
