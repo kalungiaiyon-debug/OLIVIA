@@ -53,7 +53,8 @@ else:
 
 OLIVIA_MODEL = os.getenv("OLIVIA_MODEL", "").strip()
 OPENAI_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
-if AI_PROVIDER == "openai-compatible" and "generativelanguage.googleapis.com" in OPENAI_URL.lower():
+IS_GEMINI_ENDPOINT = "generativelanguage.googleapis.com" in OPENAI_URL.lower()
+if AI_PROVIDER == "openai-compatible" and IS_GEMINI_ENDPOINT:
     OPENAI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
 else:
     OPENAI_MODEL = OLIVIA_MODEL or DEFAULT_OPENAI_MODEL
@@ -106,8 +107,16 @@ def ask_model(message):
                 "Authorization": f"Bearer {OPENAI_API_KEY}",
             },
         )
-        with urlopen(request, timeout=120) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        for attempt in range(3):
+            try:
+                with urlopen(request, timeout=120) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                break
+            except HTTPError as error:
+                if not IS_GEMINI_ENDPOINT or error.code != 503 or attempt == 2:
+                    raise
+                error.close()
+                time.sleep(2 ** attempt)
         reply = result.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
         if not reply:
             raise RuntimeError("The AI returned an empty response.")
@@ -426,6 +435,11 @@ class Handler(BaseHTTPRequestHandler):
                     detail = (
                         f"The hosted provider rate-limited the request for '{OPENAI_MODEL}'. "
                         "Check your account quota, billing, and provider limits."
+                    )
+                elif error.code == 503 and IS_GEMINI_ENDPOINT:
+                    detail = (
+                        "Google Gemini is temporarily unavailable. Olivia retried the request; "
+                        "please wait a moment and try again. No configuration change is needed."
                     )
                 else:
                     detail = f"{AI_PROVIDER} provider returned HTTP {error.code}."
