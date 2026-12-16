@@ -18,7 +18,7 @@ This first step does not sync conversation history: Olivia currently does not sa
 4. Set `GEMINI_API_KEY` and `OLIVIA_ACCESS_CODE` in the Render dashboard. Do not commit either value.
 5. Deploy and open the generated `https://...onrender.com` URL.
 
-The cloud deployment uses Gemini's OpenAI-compatible API because the local Ollama process at `127.0.0.1:11434` is not available inside a normal cloud web service. The Render blueprint configures Gemini's chat completions endpoint and `GEMINI_MODEL`. Gemini requests use low reasoning effort for quicker everyday replies. Older `OLIVIA_MODEL` dashboard values are ignored for Google's Gemini endpoint, so they cannot override the supported Gemini default. If you already deployed Olivia, add `GEMINI_API_KEY` (or use `OPENAI_API_KEY`) in the Render environment settings, then redeploy. Keep the key private.
+The cloud deployment uses Gemini's OpenAI-compatible API because the local Ollama process at `127.0.0.1:11434` is not available inside a normal cloud web service. The Render blueprint configures Gemini's chat completions endpoint and the fast `gemini-3.5-flash-lite` model with minimal reasoning effort for quick everyday replies. Older `OLIVIA_MODEL` dashboard values are ignored for Google's Gemini endpoint, so they cannot override the configured `GEMINI_MODEL`. If you already deployed Olivia, add `GEMINI_API_KEY` (or use `OPENAI_API_KEY`) in the Render environment settings, then redeploy. Keep the key private.
 
 ## Background image
 

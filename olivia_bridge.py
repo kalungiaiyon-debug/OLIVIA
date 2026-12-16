@@ -17,7 +17,7 @@ DEFAULT_IMAGE = Path(__file__).resolve().parent / "assets" / "olivia-background.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 DEFAULT_OLLAMA_MODEL = "llama3.2:1b"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 def resolve_ollama_model():
@@ -100,7 +100,9 @@ def ask_model(message):
             "temperature": 0.7,
         }
         if AI_PROVIDER == "openai-compatible" and IS_GEMINI_ENDPOINT:
-            payload["reasoning_effort"] = "low"
+            payload["reasoning_effort"] = (
+                "minimal" if OPENAI_MODEL == "gemini-3.5-flash-lite" else "low"
+            )
         request = Request(
             OPENAI_URL,
             data=json.dumps(payload).encode("utf-8"),

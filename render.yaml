@@ -8,7 +8,7 @@ services:
       - key: OLIVIA_PROVIDER
         value: openai-compatible
       - key: GEMINI_MODEL
-        value: gemini-4-hydrogen
+        value: gemini-3.5-flash-lite
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_BASE_URL
