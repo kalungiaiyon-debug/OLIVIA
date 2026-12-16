@@ -2,12 +2,20 @@
 
 Olivia is a small Python web app. The included Render configuration runs it as a 24/7 web service.
 
+## Use Olivia across devices
+
+Olivia can be installed from its HTTPS website as a web app on Android, iPhone/iPad, and desktop browsers. Open the deployed site on each device and use the browser's **Install app** or **Add to Home Screen** option. Sign in with the same private access code on each device.
+
+Set `OLIVIA_ACCESS_CODE` in the Render dashboard to a long, unique passphrase and redeploy. Anyone with this shared code can access Olivia, so do not share it. Sign-in lasts up to 30 days while the service stays running; a service restart or redeploy signs devices out. The **Lock** button signs that device out.
+
+This first step does not sync conversation history: Olivia currently does not save chats. Cloud-synced history and preferences need a persistent database and will be a later setup step. The app shell may load offline after installation, but sending messages still requires an internet connection.
+
 ## Deploy on Render
 
 1. Push this folder to a GitHub repository.
 2. In Render, choose **New > Blueprint** and select the repository.
 3. Render reads `render.yaml` and creates the web service.
-4. Set `GEMINI_API_KEY` in the Render dashboard to the Gemini API key. Do not commit the key.
+4. Set `GEMINI_API_KEY` and `OLIVIA_ACCESS_CODE` in the Render dashboard. Do not commit either value.
 5. Deploy and open the generated `https://...onrender.com` URL.
 
 The cloud deployment uses Gemini's OpenAI-compatible API because the local Ollama process at `127.0.0.1:11434` is not available inside a normal cloud web service. The Render blueprint configures Gemini's chat completions endpoint and model. If you already deployed Olivia, add `GEMINI_API_KEY` in the Render environment settings, then redeploy. Keep the key private.
@@ -21,5 +29,6 @@ The selected background is bundled at `assets/olivia-background.jpeg`, so the sa
 ```powershell
 $env:OLIVIA_PROVIDER = "ollama"
 $env:OLIVIA_MODEL = "llama3.2:1b"
+$env:OLIVIA_ACCESS_CODE = "use-a-long-private-passphrase"
 python olivia_bridge.py
 ```

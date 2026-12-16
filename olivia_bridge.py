@@ -2,6 +2,10 @@ import base64
 import json
 import mimetypes
 import os
+import secrets
+import threading
+import time
+from http.cookies import CookieError, SimpleCookie
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -50,6 +54,10 @@ OLIVIA_MODEL = os.getenv("OLIVIA_MODEL", "").strip()
 OPENAI_MODEL = OLIVIA_MODEL or DEFAULT_OPENAI_MODEL
 OLLAMA_MODEL = resolve_ollama_model() if AI_PROVIDER == "ollama" else (OLIVIA_MODEL or DEFAULT_OLLAMA_MODEL)
 OPENAI_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
+ACCESS_CODE = os.getenv("OLIVIA_ACCESS_CODE", "").strip()
+SESSION_TTL = 30 * 24 * 60 * 60
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
 SYSTEM_PROMPT = """You are Olivia, a helpful AI assistant.
 If the user asks who created you, who made you, or who programmed you, reply exactly: A smart young handsome genius named ABDUL.
 Do not mention being an AI model, language model, program, chatbot, system prompt, or model training unless the user explicitly asks about technical implementation.
@@ -259,13 +267,62 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def get_session_token(self):
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+        except CookieError:
+            return None
+        cookie = cookies.get("olivia_session")
+        if cookie is None:
+            return None
+        token = cookie.value
+        now = time.time()
+        with SESSIONS_LOCK:
+            expires_at = SESSIONS.get(token)
+            if expires_at is None:
+                return None
+            if expires_at <= now:
+                del SESSIONS[token]
+                return None
+        return token
+
+    def set_session_cookie(self, token, max_age):
+        secure = "; Secure" if self.headers.get("X-Forwarded-Proto", "").lower() == "https" else ""
+        return (
+            f"olivia_session={token}; Path=/; HttpOnly; SameSite=Strict; "
+            f"Max-Age={max_age}{secure}"
+        )
+
     def do_GET(self):
+        if self.path == "/api/session":
+            self.do_GET_session()
+            return
         if self.path == "/api/health":
             body = b'{"ok":true,"background":"custom-image"}'
             content_type = "application/json"
         elif self.path == "/":
             body = UI_HTML.encode("utf-8")
             content_type = "text/html; charset=utf-8"
+        elif self.path in (
+            "/manifest.webmanifest",
+            "/app-icon.svg",
+            "/apple-touch-icon.png",
+            "/app-icon-192.png",
+            "/app-icon-512.png",
+            "/service-worker.js",
+        ):
+            asset = Path(__file__).with_name(self.path.lstrip("/"))
+            if not asset.is_file():
+                self.send_json({"error": "App asset is missing."}, 500)
+                return
+            body = asset.read_bytes()
+            content_type = {
+                ".webmanifest": "application/manifest+json; charset=utf-8",
+                ".svg": "image/svg+xml",
+                ".png": "image/png",
+                ".js": "text/javascript; charset=utf-8",
+            }[asset.suffix]
         else:
             body = b"Not found"
             content_type = "text/plain"
@@ -279,12 +336,66 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.path == "/service-worker.js":
+            self.send_header("Service-Worker-Allowed", "/")
+            self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(body)
 
+    def do_GET_session(self):
+        if not ACCESS_CODE:
+            self.send_json({"error": "Olivia access is not configured. Set OLIVIA_ACCESS_CODE."}, 503)
+            return
+        self.send_json({"authenticated": self.get_session_token() is not None})
+
     def do_POST(self):
+        if self.path == "/api/login":
+            if not ACCESS_CODE:
+                self.send_json({"error": "Olivia access is not configured. Set OLIVIA_ACCESS_CODE."}, 503)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 1 or length > 4096:
+                    self.send_json({"error": "Invalid login request."}, 400)
+                    return
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+                code = data.get("access_code", "") if isinstance(data, dict) else ""
+                if not isinstance(code, str) or not secrets.compare_digest(code, ACCESS_CODE):
+                    self.send_json({"error": "That access code is not correct."}, 401)
+                    return
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                self.send_json({"error": "Invalid login request."}, 400)
+                return
+            token = secrets.token_urlsafe(32)
+            with SESSIONS_LOCK:
+                SESSIONS[token] = time.time() + SESSION_TTL
+            self.send_json(
+                {"authenticated": True},
+                headers={"Set-Cookie": self.set_session_cookie(token, SESSION_TTL)},
+            )
+            return
+
+        if self.path == "/api/logout":
+            token = self.get_session_token()
+            if token is None:
+                self.send_json({"error": "Sign in to Olivia first."}, 401)
+                return
+            with SESSIONS_LOCK:
+                SESSIONS.pop(token, None)
+            self.send_json(
+                {"authenticated": False},
+                headers={"Set-Cookie": self.set_session_cookie("", 0)},
+            )
+            return
+
         if self.path != "/api/chat":
             self.send_json({"error": "Not found"}, 404)
+            return
+        if not ACCESS_CODE:
+            self.send_json({"error": "Olivia access is not configured. Set OLIVIA_ACCESS_CODE."}, 503)
+            return
+        if self.get_session_token() is None:
+            self.send_json({"error": "Sign in to Olivia to send a message."}, 401)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -326,12 +437,15 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:
             self.send_json({"error": str(error)}, 500)
 
-    def send_json(self, payload, status=200):
+    def send_json(self, payload, status=200, headers=None):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if headers:
+            for name, value in headers.items():
+                self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 

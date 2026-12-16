@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#27342c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Olivia">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/app-icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Olivia — your thinking space</title>
 <style>
 :root {
@@ -35,10 +40,53 @@ body::before {
 }
 button, textarea { font: inherit; }
 button { -webkit-tap-highlight-color: transparent; }
-button:focus-visible, textarea:focus-visible {
+button:focus-visible, textarea:focus-visible, input:focus-visible {
   outline: 3px solid rgba(232, 107, 71, .58);
   outline-offset: 3px;
 }
+.login-screen[hidden], .app[hidden] { display: none; }
+.login-screen {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  min-height: 100vh;
+  min-height: 100svh;
+  place-items: center;
+  padding: 24px;
+}
+.login-card {
+  width: min(100%, 390px);
+  padding: 30px;
+  border: 1px solid rgba(255, 255, 255, .55);
+  border-radius: 24px;
+  background: rgba(255, 255, 255, .9);
+  box-shadow: var(--shadow);
+  text-align: center;
+  backdrop-filter: blur(18px);
+}
+.login-card h1 { margin: 0; font: 600 32px Georgia, serif; }
+.login-card p { margin: 10px 0 20px; color: var(--muted); }
+.login-card form { display: flex; gap: 8px; }
+.login-card input {
+  min-width: 0;
+  flex: 1;
+  padding: 12px;
+  border: 1px solid rgba(29, 41, 34, .2);
+  border-radius: 12px;
+  background: white;
+  color: var(--ink);
+}
+.login-card button, .logout {
+  border: 0;
+  border-radius: 12px;
+  background: var(--accent);
+  color: white;
+  cursor: pointer;
+  font-weight: 650;
+}
+.login-card button { padding: 0 16px; }
+.login-card button:disabled, .logout:disabled { cursor: wait; opacity: .6; }
+.login-error { min-height: 22px; margin: 12px 0 0 !important; color: #a3312c !important; font-size: 13px; }
 .app {
   position: relative;
   z-index: 1;
@@ -92,6 +140,9 @@ button:focus-visible, textarea:focus-visible {
   box-shadow: 0 0 10px rgba(182, 228, 168, .7);
   content: "";
 }
+.topbar-actions { display: flex; align-items: center; gap: 10px; }
+.logout { padding: 7px 11px; border: 1px solid rgba(255, 255, 255, .26); background: rgba(28, 39, 32, .25); font-size: 12px; backdrop-filter: blur(10px); }
+.logout:hover { background: rgba(28, 39, 32, .42); }
 .conversation {
   display: flex;
   min-height: 0;
@@ -247,13 +298,27 @@ button:focus-visible, textarea:focus-visible {
 </style>
 </head>
 <body>
-<main class="app">
+<main class="login-screen" id="loginScreen" hidden>
+  <section class="login-card" aria-labelledby="loginTitle">
+    <h1 id="loginTitle">Olivia</h1>
+    <p>Enter your private access code to continue.</p>
+    <form id="loginForm">
+      <input id="accessCode" type="password" aria-label="Private access code" placeholder="Access code" autocomplete="current-password" required>
+      <button id="loginButton" type="submit">Continue</button>
+    </form>
+    <p class="login-error" id="loginError" role="status" aria-live="polite"></p>
+  </section>
+</main>
+<main class="app" hidden>
   <header class="topbar">
     <div class="identity">
       <div class="avatar" aria-hidden="true">O</div>
       <div><h1>Olivia</h1><p>A calm place to think things through</p></div>
     </div>
-    <div class="availability">Ready to chat</div>
+    <div class="topbar-actions">
+      <div class="availability">Ready to chat</div>
+      <button class="logout" id="logout" type="button">Lock</button>
+    </div>
   </header>
   <section class="conversation" aria-label="Conversation with Olivia">
     <section class="messages" id="messages" aria-live="polite" aria-relevant="additions text">
@@ -285,7 +350,73 @@ button:focus-visible, textarea:focus-visible {
   const send = document.getElementById('send');
   const voice = document.getElementById('voice');
   const note = document.getElementById('composerNote');
+  const app = document.querySelector('.app');
+  const loginScreen = document.getElementById('loginScreen');
+  const loginForm = document.getElementById('loginForm');
+  const accessCode = document.getElementById('accessCode');
+  const loginButton = document.getElementById('loginButton');
+  const loginError = document.getElementById('loginError');
+  const logout = document.getElementById('logout');
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+  function showLogin(message) {
+    app.hidden = true;
+    loginScreen.hidden = false;
+    loginError.textContent = message || '';
+    accessCode.focus();
+  }
+
+  function showApp() {
+    loginScreen.hidden = true;
+    app.hidden = false;
+  }
+
+  async function checkSession() {
+    try {
+      const response = await fetch('/api/session');
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Unable to check access.');
+      if (result.authenticated) showApp();
+      else showLogin('');
+    } catch (error) {
+      showLogin(error.message);
+    }
+  }
+
+  loginForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    loginButton.disabled = true;
+    loginError.textContent = '';
+    try {
+      const response = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ access_code: accessCode.value })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Sign-in failed.');
+      accessCode.value = '';
+      showApp();
+    } catch (error) {
+      loginError.textContent = error.message;
+    } finally {
+      loginButton.disabled = false;
+    }
+  });
+
+  logout.addEventListener('click', async () => {
+    logout.disabled = true;
+    try {
+      const response = await fetch('/api/logout', { method: 'POST' });
+      if (!response.ok) throw new Error('Could not lock Olivia. Please try again.');
+      messages.replaceChildren();
+      showLogin('');
+    } catch (error) {
+      note.textContent = error.message;
+    } finally {
+      logout.disabled = false;
+    }
+  });
 
   function addMessage(role, text) {
     const item = document.createElement('div');
@@ -372,6 +503,13 @@ button:focus-visible, textarea:focus-visible {
       form.requestSubmit();
     }
   });
+
+  checkSession();
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/service-worker.js').catch(error => {
+      console.error('Olivia could not enable offline app installation.', error);
+    });
+  }
 })();
 </script>
 </body>
