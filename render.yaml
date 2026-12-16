@@ -7,7 +7,7 @@ services:
     envVars:
       - key: OLIVIA_PROVIDER
         value: openai-compatible
-      - key: OLIVIA_MODEL
+      - key: GEMINI_MODEL
         value: gemini-4-hydrogen
       - key: GEMINI_API_KEY
         sync: false

@@ -17,6 +17,7 @@ DEFAULT_IMAGE = Path(__file__).resolve().parent / "assets" / "olivia-background.
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434/api/chat")
 DEFAULT_OLLAMA_MODEL = "llama3.2:1b"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 
 
 def resolve_ollama_model():
@@ -51,9 +52,12 @@ else:
     AI_PROVIDER = "ollama"
 
 OLIVIA_MODEL = os.getenv("OLIVIA_MODEL", "").strip()
-OPENAI_MODEL = OLIVIA_MODEL or DEFAULT_OPENAI_MODEL
-OLLAMA_MODEL = resolve_ollama_model() if AI_PROVIDER == "ollama" else (OLIVIA_MODEL or DEFAULT_OLLAMA_MODEL)
 OPENAI_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1/chat/completions")
+if AI_PROVIDER == "openai-compatible" and "generativelanguage.googleapis.com" in OPENAI_URL.lower():
+    OPENAI_MODEL = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+else:
+    OPENAI_MODEL = OLIVIA_MODEL or DEFAULT_OPENAI_MODEL
+OLLAMA_MODEL = resolve_ollama_model() if AI_PROVIDER == "ollama" else (OLIVIA_MODEL or DEFAULT_OLLAMA_MODEL)
 ACCESS_CODE = os.getenv("OLIVIA_ACCESS_CODE", "").strip()
 SESSION_TTL = 30 * 24 * 60 * 60
 SESSIONS = {}
@@ -69,7 +73,7 @@ def background_css():
     if image_path.is_file():
         mime_type = mimetypes.guess_type(image_path.name)[0] or "image/jpeg"
         encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
-        return f'url("data:{mime_type};base64,{encoded}") center/cover fixed'
+        return f'url("data:{mime_type};base64,{encoded}")'
     return "linear-gradient(135deg, #f8efe7, #d85b3d)"
 
 
