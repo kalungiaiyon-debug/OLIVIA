@@ -99,6 +99,8 @@ def ask_model(message):
             ],
             "temperature": 0.7,
         }
+        if AI_PROVIDER == "openai-compatible" and IS_GEMINI_ENDPOINT:
+            payload["reasoning_effort"] = "low"
         request = Request(
             OPENAI_URL,
             data=json.dumps(payload).encode("utf-8"),
