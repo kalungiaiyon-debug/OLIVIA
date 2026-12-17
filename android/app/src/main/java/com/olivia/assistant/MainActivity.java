@@ -60,9 +60,6 @@ public final class MainActivity extends Activity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService network = Executors.newSingleThreadExecutor();
     private final ArrayList<ChatRow> chat = new ArrayList<>();
-    private final Runnable wakeRestart = () -> {
-        if (wakeEnabled && foreground && !sending && !speaking) startListening();
-    };
     private CookieManager cookies;
     private SharedPreferences preferences;
     private LinearLayout root;
@@ -88,6 +85,9 @@ public final class MainActivity extends Activity {
     private boolean sending;
     private boolean speaking;
     private boolean speechReady;
+    private final Runnable wakeRestart = () -> {
+        if (wakeEnabled && foreground && !sending && !speaking) startListening();
+    };
 
     @Override
     protected void onCreate(Bundle state) {
