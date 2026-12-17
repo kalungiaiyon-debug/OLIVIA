@@ -4,16 +4,19 @@ import android.Manifest;
 import android.app.AlertDialog;
 import android.app.Activity;
 import android.app.TimePickerDialog;
+import android.app.role.RoleManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.media.AudioManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.AlarmClock;
@@ -59,11 +62,14 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class MainActivity extends Activity {
-    private static final String PREFS = "olivia_settings";
+    static final String PREFS = "olivia_settings";
     private static final String PREF_URL = "service_url";
+    static final String PREF_ASSISTANT_TOKEN = "assistant_launch_token";
     private static final int REQUEST_AUDIO = 41;
     private static final int REQUEST_OPEN_FILE = 42;
     private static final int REQUEST_CALL = 43;
+    private static final int REQUEST_ASSISTANT_ROLE = 44;
+    static final String EXTRA_START_VOICE_TOKEN = "com.olivia.assistant.START_VOICE_TOKEN";
     private static final int INK = Color.rgb(29, 41, 34);
     private static final int MUTED = Color.rgb(100, 113, 104);
     private static final int ACCENT = Color.rgb(232, 107, 71);
@@ -103,6 +109,7 @@ public final class MainActivity extends Activity {
     private boolean sending;
     private boolean speaking;
     private boolean speechReady;
+    private boolean startVoiceOnNextChat;
     private boolean awaitingCallConfirmation;
     private boolean awaitingCallPermission;
     private boolean awaitingWhatsAppMessage;
@@ -119,6 +126,7 @@ public final class MainActivity extends Activity {
         cookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
         java.net.CookieHandler.setDefault(cookies);
         preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
+        startVoiceOnNextChat = consumeAssistantVoiceToken(getIntent());
         baseUrl = preferences.getString(PREF_URL, "");
         speech = new TextToSpeech(this, result -> {
             if (result == TextToSpeech.SUCCESS) {
@@ -180,7 +188,28 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
+        if (startVoiceOnNextChat && composer != null) {
+            main.postDelayed(this::startAssistantVoiceInput, 250);
+        }
         if (wakeEnabled && !awaitingCallPermission) restartWakeListening();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (consumeAssistantVoiceToken(intent)) {
+            startVoiceOnNextChat = true;
+            if (composer != null) main.postDelayed(this::startAssistantVoiceInput, 250);
+        }
+    }
+
+    private boolean consumeAssistantVoiceToken(Intent intent) {
+        String supplied = intent.getStringExtra(EXTRA_START_VOICE_TOKEN);
+        String expected = preferences.getString(PREF_ASSISTANT_TOKEN, null);
+        if (supplied == null || expected == null || !expected.equals(supplied)) return false;
+        preferences.edit().remove(PREF_ASSISTANT_TOKEN).apply();
+        return true;
     }
 
     @Override
@@ -392,6 +421,7 @@ public final class MainActivity extends Activity {
         root.addView(composerRow);
         setContentView(root);
         updateWakeUi();
+        if (startVoiceOnNextChat) main.postDelayed(this::startAssistantVoiceInput, 250);
     }
 
     private void showDeviceTasks() {
@@ -403,7 +433,8 @@ public final class MainActivity extends Activity {
                 "Prepare a text message",
                 "Open the phone dialer",
                 "Choose and open a file",
-                "Prepare a WhatsApp message"
+                "Prepare a WhatsApp message",
+                "Set Olivia as device assistant"
         };
         new AlertDialog.Builder(this)
                 .setTitle("What should Olivia do?")
@@ -433,12 +464,42 @@ public final class MainActivity extends Activity {
                         case 7:
                             promptToPrepareWhatsApp();
                             break;
+                        case 8:
+                            requestAssistantRole();
+                            break;
                         default:
                             break;
                     }
                 })
                 .setNegativeButton("Cancel", null)
                 .show();
+    }
+
+    private void requestAssistantRole() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            showMessage("Android's assistant role requires Android 10 or later.");
+            return;
+        }
+        RoleManager roleManager = getSystemService(RoleManager.class);
+        if (roleManager == null || !roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
+            showMessage("This Android version doesn't offer the assistant app role.");
+            return;
+        }
+        if (roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
+            showMessage("Olivia is already the device assistant. Use your phone's assistant gesture to open it. This does not enable a custom wake word.");
+            return;
+        }
+        confirm("Set Olivia as device assistant?",
+                "This replaces your current assistant for the system assistant gesture. Android will ask you to approve the change. It does not enable “Hey Olivia” while the app is closed.",
+                () -> {
+                    try {
+                        startActivityForResult(
+                                roleManager.createRequestRoleIntent(RoleManager.ROLE_ASSISTANT),
+                                REQUEST_ASSISTANT_ROLE);
+                    } catch (android.content.ActivityNotFoundException | SecurityException ex) {
+                        showMessage("Android couldn't open the assistant-role settings.");
+                    }
+                });
     }
 
     private void promptToOpenAppOrWebsite() {
@@ -687,6 +748,16 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_ASSISTANT_ROLE) {
+            RoleManager roleManager = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? getSystemService(RoleManager.class) : null;
+            boolean isAssistant = roleManager != null
+                    && roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT);
+            showMessage(isAssistant
+                    ? "Olivia is now the device assistant. Use your phone's assistant gesture to launch her; the app will ask for microphone permission if needed. Custom “Hey Olivia” listening still works only while Olivia is open."
+                    : "No assistant change was made.");
+            return;
+        }
         if (requestCode != REQUEST_OPEN_FILE || resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri selectedFile = data.getData();
         Intent open = new Intent(Intent.ACTION_VIEW)
@@ -795,6 +866,12 @@ public final class MainActivity extends Activity {
         startListening();
     }
 
+    private void startAssistantVoiceInput() {
+        if (!startVoiceOnNextChat || composer == null || !foreground) return;
+        startVoiceOnNextChat = false;
+        startTapToTalk();
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -899,7 +976,7 @@ public final class MainActivity extends Activity {
             awaitingWhatsAppMessage = false;
             awaitingWhatsAppConfirmation = true;
             speakActionPrompt("I heard: " + pendingWhatsAppMessage
-                    + ". Say confirm draft to open WhatsApp, or cancel.");
+                    + ". Say confirm draft or override draft to open WhatsApp, or cancel.");
             return;
         }
         if (awaitingWhatsAppConfirmation) {
@@ -979,7 +1056,106 @@ public final class MainActivity extends Activity {
             speakActionPrompt("What message should I draft for " + number + "?");
             return true;
         }
+
+        java.util.regex.Matcher openApp = java.util.regex.Pattern
+                .compile("(?i)^(?:please\\s+)?open\\s+(?:app\\s+)?(.+)$")
+                .matcher(command.trim());
+        if (openApp.matches()) {
+            String target = openApp.group(1).trim();
+            if (looksLikeWebsite(target)) openWebsiteFromVoice(target);
+            else openAppFromVoice(target);
+            return true;
+        }
+
+        java.util.regex.Matcher timer = java.util.regex.Pattern
+                .compile("(?i)^(?:set|start)(?:\\s+a)?\\s+timer\\s+for\\s+(\\d{1,3})\\s+(seconds?|minutes?|hours?)$")
+                .matcher(command.trim());
+        if (timer.matches()) {
+            startTimerFromVoice(Integer.parseInt(timer.group(1)), timer.group(2).toLowerCase(Locale.ROOT));
+            return true;
+        }
+
+        if (normalized.matches("(?:(?:turn|set) )?volume (?:up|higher|down|lower)")) {
+            adjustMediaVolume(normalized.endsWith("up") || normalized.endsWith("higher"));
+            return true;
+        }
         return false;
+    }
+
+    private void openAppFromVoice(String query) {
+        Intent launcherQuery = new Intent(Intent.ACTION_MAIN);
+        launcherQuery.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> installed = getPackageManager().queryIntentActivities(
+                launcherQuery, PackageManager.MATCH_DEFAULT_ONLY);
+        List<ResolveInfo> matches = new ArrayList<>();
+        for (ResolveInfo app : installed) {
+            if (app.activityInfo == null || getPackageName().equals(app.activityInfo.packageName)) continue;
+            CharSequence label = app.loadLabel(getPackageManager());
+            if (label != null && label.toString().equalsIgnoreCase(query)) {
+                launchAppFromVoice(app);
+                return;
+            }
+            if (label != null && label.toString().toLowerCase(Locale.ROOT)
+                    .contains(query.toLowerCase(Locale.ROOT))) {
+                matches.add(app);
+            }
+        }
+        if (matches.size() == 1) {
+            launchAppFromVoice(matches.get(0));
+        } else if (matches.size() > 1) {
+            CharSequence[] labels = new CharSequence[matches.size()];
+            for (int i = 0; i < matches.size(); i++) labels[i] = matches.get(i).loadLabel(getPackageManager());
+            new AlertDialog.Builder(this)
+                    .setTitle("Which app should I open?")
+                    .setItems(labels, (dialog, which) -> launchAppFromVoice(matches.get(which)))
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        } else {
+            showMessage("I couldn't find an installed app named " + query + ".");
+        }
+    }
+
+    private void launchAppFromVoice(ResolveInfo app) {
+        Intent launch = new Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(app.activityInfo.packageName, app.activityInfo.name);
+        launchExternal(launch, "Android couldn't open " + app.loadLabel(getPackageManager()) + ".");
+    }
+
+    private void openWebsiteFromVoice(String address) {
+        Uri uri = Uri.parse(address.contains("://") ? address : "https://" + address);
+        String scheme = uri.getScheme();
+        if (uri.getHost() == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
+            showMessage("Say a valid website address using http or https.");
+            return;
+        }
+        launchExternal(new Intent(Intent.ACTION_VIEW, uri), "No browser app is available to open this website.");
+    }
+
+    private void startTimerFromVoice(int amount, String unit) {
+        int multiplier = unit.startsWith("hour") ? 3600 : unit.startsWith("minute") ? 60 : 1;
+        long seconds = (long) amount * multiplier;
+        if (amount < 1 || seconds > 10800) {
+            showMessage("Voice timers must be between 1 second and 3 hours.");
+            return;
+        }
+        Intent intent = new Intent(AlarmClock.ACTION_SET_TIMER)
+                .putExtra(AlarmClock.EXTRA_LENGTH, (int) seconds)
+                .putExtra(AlarmClock.EXTRA_MESSAGE, "Olivia timer")
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, true);
+        launchExternal(intent, "No compatible clock app is available.");
+    }
+
+    private void adjustMediaVolume(boolean increase) {
+        AudioManager audio = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+        if (audio == null || audio.isVolumeFixed()) {
+            showMessage("Media volume can't be changed on this device.");
+            return;
+        }
+        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                increase ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
+                AudioManager.FLAG_SHOW_UI);
+        status.setText(increase ? "Media volume increased." : "Media volume decreased.");
     }
 
     private void setHandsFreeMode(boolean enabled) {
@@ -1002,20 +1178,21 @@ public final class MainActivity extends Activity {
         }
         pendingCallNumber = number;
         awaitingCallConfirmation = true;
-        speakActionPrompt("I heard " + number + ". Say confirm call to place the call, or cancel.");
+        speakActionPrompt("I heard " + number + ". Say confirm call or override call to place it, or cancel.");
     }
 
     private void handleCallConfirmation(String transcript) {
         String answer = removeWakePhrase(transcript).toLowerCase(Locale.ROOT)
                 .replaceAll("[^a-z ]", "").trim();
         if (answer.equals("confirm") || answer.equals("confirm call") || answer.equals("yes")
-                || answer.equals("yes call") || answer.equals("call now")) {
+                || answer.equals("yes call") || answer.equals("call now") || answer.equals("override")
+                || answer.equals("override call")) {
             awaitingCallConfirmation = false;
             requestCallPermissionAndPlaceCall();
         } else if (answer.equals("cancel") || answer.equals("no") || answer.equals("stop")) {
             cancelPendingVoiceAction("Call cancelled.");
         } else {
-            speakActionPrompt("Please say confirm call to place it, or cancel.");
+            speakActionPrompt("Please say confirm call or override call to place it, or cancel.");
         }
     }
 
@@ -1023,7 +1200,7 @@ public final class MainActivity extends Activity {
         String answer = removeWakePhrase(transcript).toLowerCase(Locale.ROOT)
                 .replaceAll("[^a-z ]", "").trim();
         if (answer.equals("confirm") || answer.equals("confirm draft") || answer.equals("yes")
-                || answer.equals("open whatsapp")) {
+                || answer.equals("open whatsapp") || answer.equals("override") || answer.equals("override draft")) {
             String number = pendingWhatsAppNumber;
             String message = pendingWhatsAppMessage;
             clearPendingVoiceAction();
@@ -1032,7 +1209,7 @@ public final class MainActivity extends Activity {
         } else if (answer.equals("cancel") || answer.equals("no") || answer.equals("stop")) {
             cancelPendingVoiceAction("WhatsApp draft cancelled.");
         } else {
-            speakActionPrompt("Please say confirm draft to open WhatsApp, or cancel.");
+            speakActionPrompt("Please say confirm draft or override draft to open WhatsApp, or cancel.");
         }
     }
 
