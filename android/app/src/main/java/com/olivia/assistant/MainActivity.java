@@ -18,6 +18,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
+import android.telephony.PhoneNumberUtils;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
@@ -62,6 +63,7 @@ public final class MainActivity extends Activity {
     private static final String PREF_URL = "service_url";
     private static final int REQUEST_AUDIO = 41;
     private static final int REQUEST_OPEN_FILE = 42;
+    private static final int REQUEST_CALL = 43;
     private static final int INK = Color.rgb(29, 41, 34);
     private static final int MUTED = Color.rgb(100, 113, 104);
     private static final int ACCENT = Color.rgb(232, 107, 71);
@@ -89,6 +91,10 @@ public final class MainActivity extends Activity {
     private TextToSpeech speech;
     private String baseUrl = "";
     private String pendingSpeech;
+    private String pendingActionPrompt;
+    private String pendingCallNumber;
+    private String pendingWhatsAppNumber;
+    private String pendingWhatsAppMessage;
     private String spokenResponse;
     private boolean foreground;
     private boolean wakeEnabled;
@@ -97,8 +103,12 @@ public final class MainActivity extends Activity {
     private boolean sending;
     private boolean speaking;
     private boolean speechReady;
+    private boolean awaitingCallConfirmation;
+    private boolean awaitingCallPermission;
+    private boolean awaitingWhatsAppMessage;
+    private boolean awaitingWhatsAppConfirmation;
     private final Runnable wakeRestart = () -> {
-        if (wakeEnabled && foreground && !sending && !speaking) startListening();
+        if (wakeEnabled && !awaitingCallPermission && foreground && !sending && !speaking) startListening();
     };
 
     @Override
@@ -118,10 +128,18 @@ public final class MainActivity extends Activity {
                     String text = pendingSpeech;
                     pendingSpeech = null;
                     speakReply(text);
+                } else if (pendingActionPrompt != null) {
+                    String prompt = pendingActionPrompt;
+                    pendingActionPrompt = null;
+                    speakActionPrompt(prompt);
                 }
             } else {
                 speaking = false;
-                restartWakeListening();
+                if (pendingActionPrompt != null) {
+                    pendingActionPrompt = null;
+                    cancelPendingVoiceAction("Speech output isn't available, so no action was taken.");
+                }
+                resumeListeningAfterSpeech();
             }
         });
         speech.setOnUtteranceProgressListener(new UtteranceProgressListener() {
@@ -134,7 +152,7 @@ public final class MainActivity extends Activity {
             public void onDone(String utteranceId) {
                 main.post(() -> {
                     speaking = false;
-                    restartWakeListening();
+                    resumeListeningAfterSpeech();
                 });
             }
 
@@ -142,7 +160,11 @@ public final class MainActivity extends Activity {
             public void onError(String utteranceId) {
                 main.post(() -> {
                     speaking = false;
-                    restartWakeListening();
+                    if ("olivia-action-confirmation".equals(utteranceId)) {
+                        cancelPendingVoiceAction("I couldn't read the confirmation. No action was taken.");
+                    } else {
+                        resumeListeningAfterSpeech();
+                    }
                 });
             }
         });
@@ -158,7 +180,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
-        if (wakeEnabled) restartWakeListening();
+        if (wakeEnabled && !awaitingCallPermission) restartWakeListening();
     }
 
     @Override
@@ -187,6 +209,7 @@ public final class MainActivity extends Activity {
     private void showLogin(String message) {
         wakeEnabled = false;
         awaitingWakeCommand = false;
+        clearPendingVoiceAction();
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setGravity(Gravity.CENTER);
@@ -379,7 +402,8 @@ public final class MainActivity extends Activity {
                 "Create a calendar event or reminder",
                 "Prepare a text message",
                 "Open the phone dialer",
-                "Choose and open a file"
+                "Choose and open a file",
+                "Prepare a WhatsApp message"
         };
         new AlertDialog.Builder(this)
                 .setTitle("What should Olivia do?")
@@ -405,6 +429,9 @@ public final class MainActivity extends Activity {
                             break;
                         case 6:
                             confirm("Choose a file", "Android will let you choose a file and an installed app to open it. Olivia only gets access to the file you select.", this::chooseFile);
+                            break;
+                        case 7:
+                            promptToPrepareWhatsApp();
                             break;
                         default:
                             break;
@@ -591,6 +618,47 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private void promptToPrepareWhatsApp() {
+        EditText number = inputField("WhatsApp number with country code", InputType.TYPE_CLASS_PHONE);
+        EditText message = inputField("Message", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        LinearLayout content = verticalForm(number, message);
+        new AlertDialog.Builder(this)
+                .setTitle("Prepare a WhatsApp message")
+                .setView(content)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Continue", (dialog, which) -> {
+                    String recipient = normalizeWhatsAppNumber(number.getText().toString());
+                    String body = message.getText().toString().trim();
+                    if (recipient == null || body.isEmpty()) {
+                        showMessage("Enter a valid WhatsApp number with country code and a message.");
+                        return;
+                    }
+                    confirm("Review WhatsApp draft", "Open WhatsApp with this message drafted. It will not be sent until you tap Send:\n\n"
+                            + body, () -> openWhatsAppDraft(recipient, body));
+                })
+                .show();
+    }
+
+    private String normalizeWhatsAppNumber(String value) {
+        String digits = value.replaceAll("[^0-9]", "");
+        return digits.length() >= 8 && digits.length() <= 15 ? digits : null;
+    }
+
+    private void openWhatsAppDraft(String number, String message) {
+        String whatsappPackage = getPackageManager().getLaunchIntentForPackage("com.whatsapp") != null
+                ? "com.whatsapp"
+                : getPackageManager().getLaunchIntentForPackage("com.whatsapp.w4b") != null
+                ? "com.whatsapp.w4b"
+                : null;
+        if (whatsappPackage == null) {
+            showMessage("Install WhatsApp or WhatsApp Business to open this draft.");
+            return;
+        }
+        Uri uri = Uri.parse("https://wa.me/" + number + "?text=" + Uri.encode(message));
+        launchExternal(new Intent(Intent.ACTION_VIEW, uri).setPackage(whatsappPackage),
+                "No browser or WhatsApp app is available to open this draft.");
+    }
+
     private void promptToOpenDialer() {
         promptForText("Open phone dialer", "Phone number", InputType.TYPE_CLASS_PHONE, number -> {
             String destination = number.trim();
@@ -692,7 +760,7 @@ public final class MainActivity extends Activity {
             awaitingWakeCommand = false;
             main.removeCallbacks(wakeRestart);
             stopRecognition();
-            status.setText("Wake phrase off.");
+            status.setText("Hands-free mode off.");
             updateWakeUi();
             return;
         }
@@ -730,12 +798,23 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_CALL) {
+            awaitingCallPermission = false;
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                    && pendingCallNumber != null) {
+                placeCall(pendingCallNumber);
+            } else {
+                pendingCallNumber = null;
+                if (status != null) status.setText("Call permission was not granted; no call was made.");
+            }
+            return;
+        }
         if (requestCode != REQUEST_AUDIO) return;
         if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             startListening();
         } else {
             wakeEnabled = false;
-            status.setText("Microphone permission is needed for voice input.");
+            status.setText("Microphone permission is needed for hands-free listening.");
             updateWakeUi();
         }
     }
@@ -747,9 +826,15 @@ public final class MainActivity extends Activity {
             recognizer.setRecognitionListener(new RecognitionListener() {
                 @Override public void onReadyForSpeech(Bundle params) {
                     listening = true;
-                    status.setText(wakeEnabled
-                            ? (awaitingWakeCommand ? "Olivia heard you. Ask your question now." : "Listening for “Hey Olivia”…")
-                            : "Listening…");
+                    if (awaitingCallConfirmation || awaitingWhatsAppConfirmation) {
+                        status.setText("Listening for your confirmation…");
+                    } else if (awaitingWhatsAppMessage) {
+                        status.setText("Listening for your WhatsApp message…");
+                    } else {
+                        status.setText(wakeEnabled
+                                ? (awaitingWakeCommand ? "Olivia heard you. Ask your question now." : "Listening for “Hey Olivia”…")
+                                : "Listening…");
+                    }
                 }
                 @Override public void onBeginningOfSpeech() { }
                 @Override public void onRmsChanged(float rmsdB) { }
@@ -757,6 +842,12 @@ public final class MainActivity extends Activity {
                 @Override public void onEndOfSpeech() { listening = false; }
                 @Override public void onError(int error) {
                     listening = false;
+                    if (hasPendingVoiceAction()) {
+                        cancelPendingVoiceAction(error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
+                                ? "Microphone permission is required for voice confirmation. No action was taken."
+                                : "I couldn't hear the confirmation. No action was taken.");
+                        return;
+                    }
                     if (wakeEnabled && foreground && !sending) {
                         status.setText(error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
                                 ? "Allow microphone access to use the wake phrase."
@@ -768,7 +859,11 @@ public final class MainActivity extends Activity {
                     listening = false;
                     ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (matches == null || matches.isEmpty()) {
-                        restartWakeListening();
+                        if (hasPendingVoiceAction()) {
+                            cancelPendingVoiceAction("I couldn't hear you. No action was taken.");
+                        } else {
+                            restartWakeListening();
+                        }
                         return;
                     }
                     handleTranscript(matches.get(0));
@@ -791,38 +886,230 @@ public final class MainActivity extends Activity {
     }
 
     private void handleTranscript(String transcript) {
-        if (!wakeEnabled) {
-            composer.setText(transcript);
-            sendMessage(transcript);
+        if (awaitingCallConfirmation) {
+            handleCallConfirmation(transcript);
             return;
         }
-        String spoken = transcript.trim();
-        if (awaitingWakeCommand) {
-            awaitingWakeCommand = false;
-            spoken = spoken.replaceFirst("(?i)^\\s*(?:hey\\s+)?olivia[\\s,.:;!?-]*", "").trim();
-            if (spoken.isEmpty()) spoken = transcript.trim();
-        } else {
-            java.util.regex.Matcher wake = java.util.regex.Pattern
-                    .compile("(?i)\\b(?:hey\\s+)?olivia\\b")
-                    .matcher(spoken);
-            if (!wake.find()) {
-                restartWakeListening();
+        if (awaitingWhatsAppMessage) {
+            pendingWhatsAppMessage = transcript.trim();
+            if (pendingWhatsAppMessage.isEmpty()) {
+                cancelPendingVoiceAction("No message was provided.");
                 return;
             }
-            spoken = spoken.substring(wake.end()).replaceFirst("^[\\s,.:;!?-]+", "").trim();
-            if (spoken.isEmpty()) {
-                awaitingWakeCommand = true;
-                status.setText("Olivia heard you. Ask your question now.");
-                restartWakeListening();
-                return;
-            }
+            awaitingWhatsAppMessage = false;
+            awaitingWhatsAppConfirmation = true;
+            speakActionPrompt("I heard: " + pendingWhatsAppMessage
+                    + ". Say confirm draft to open WhatsApp, or cancel.");
+            return;
         }
+        if (awaitingWhatsAppConfirmation) {
+            handleWhatsAppConfirmation(transcript);
+            return;
+        }
+
+        String spoken = transcript.trim();
+        if (wakeEnabled) {
+            if (awaitingWakeCommand) {
+                awaitingWakeCommand = false;
+                spoken = removeWakePhrase(spoken);
+                if (spoken.isEmpty()) spoken = transcript.trim();
+            } else {
+                java.util.regex.Matcher wake = java.util.regex.Pattern
+                        .compile("(?i)\\b(?:hey\\s+)?olivia\\b")
+                        .matcher(spoken);
+                if (!wake.find()) {
+                    restartWakeListening();
+                    return;
+                }
+                spoken = spoken.substring(wake.end()).replaceFirst("^[\\s,.:;!?-]+", "").trim();
+                if (spoken.isEmpty()) {
+                    awaitingWakeCommand = true;
+                    status.setText("Olivia heard you. Ask your question now.");
+                    restartWakeListening();
+                    return;
+                }
+            }
+        } else {
+            spoken = removeWakePhrase(spoken);
+        }
+
+        if (handleLocalVoiceCommand(spoken)) return;
         composer.setText(spoken);
         sendMessage(spoken);
     }
 
+    private String removeWakePhrase(String transcript) {
+        return transcript.replaceFirst("(?i)^\\s*(?:hey\\s+)?olivia[\\s,.:;!?-]*", "").trim();
+    }
+
+    private boolean handleLocalVoiceCommand(String command) {
+        String normalized = command.toLowerCase(Locale.ROOT).replaceAll("[.!?,]+$", "").trim();
+        if ((normalized.startsWith("turn ") || normalized.startsWith("switch ")
+                || normalized.startsWith("enable ") || normalized.startsWith("start ")
+                || normalized.startsWith("activate ") || normalized.startsWith("disable ")
+                || normalized.startsWith("stop "))
+                && (normalized.contains("hands-free") || normalized.contains("hands free"))) {
+            boolean enable = !(normalized.contains(" off") || normalized.startsWith("disable ")
+                    || normalized.startsWith("stop "));
+            setHandsFreeMode(enable);
+            return true;
+        }
+
+        java.util.regex.Matcher call = java.util.regex.Pattern
+                .compile("(?i)^(?:please\\s+)?(?:call|phone|dial)\\s+([+0-9][0-9\\s().-]{5,})$")
+                .matcher(command.trim());
+        if (call.matches()) {
+            beginCallConfirmation(call.group(1));
+            return true;
+        }
+
+        java.util.regex.Matcher whatsapp = java.util.regex.Pattern
+                .compile("(?i)^(?:please\\s+)?(?:open\\s+)?(?:send\\s+)?(?:a\\s+)?"
+                        + "(?:whatsapp(?:\\s+message)?|message\\s+on\\s+whatsapp)(?:\\s+to)?\\s+"
+                        + "([+0-9][0-9\\s().-]{5,})$")
+                .matcher(command.trim());
+        if (whatsapp.matches()) {
+            String number = normalizeWhatsAppNumber(whatsapp.group(1));
+            if (number == null) {
+                showMessage("Say the WhatsApp number with its country code.");
+                return true;
+            }
+            pendingWhatsAppNumber = number;
+            awaitingWhatsAppMessage = true;
+            speakActionPrompt("What message should I draft for " + number + "?");
+            return true;
+        }
+        return false;
+    }
+
+    private void setHandsFreeMode(boolean enabled) {
+        if (wakeEnabled != enabled) {
+            toggleWakeMode();
+        } else if (status != null) {
+            status.setText(enabled ? "Hands-free mode is already on." : "Hands-free mode is already off.");
+        }
+    }
+
+    private void beginCallConfirmation(String rawNumber) {
+        String number = PhoneNumberUtils.normalizeNumber(rawNumber);
+        if (number == null || number.length() < 5 || number.length() > 15) {
+            showMessage("Say a valid phone number, including its country code.");
+            return;
+        }
+        if (PhoneNumberUtils.isEmergencyNumber(number)) {
+            showMessage("For safety, place emergency calls directly from the phone app.");
+            return;
+        }
+        pendingCallNumber = number;
+        awaitingCallConfirmation = true;
+        speakActionPrompt("I heard " + number + ". Say confirm call to place the call, or cancel.");
+    }
+
+    private void handleCallConfirmation(String transcript) {
+        String answer = removeWakePhrase(transcript).toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z ]", "").trim();
+        if (answer.equals("confirm") || answer.equals("confirm call") || answer.equals("yes")
+                || answer.equals("yes call") || answer.equals("call now")) {
+            awaitingCallConfirmation = false;
+            requestCallPermissionAndPlaceCall();
+        } else if (answer.equals("cancel") || answer.equals("no") || answer.equals("stop")) {
+            cancelPendingVoiceAction("Call cancelled.");
+        } else {
+            speakActionPrompt("Please say confirm call to place it, or cancel.");
+        }
+    }
+
+    private void handleWhatsAppConfirmation(String transcript) {
+        String answer = removeWakePhrase(transcript).toLowerCase(Locale.ROOT)
+                .replaceAll("[^a-z ]", "").trim();
+        if (answer.equals("confirm") || answer.equals("confirm draft") || answer.equals("yes")
+                || answer.equals("open whatsapp")) {
+            String number = pendingWhatsAppNumber;
+            String message = pendingWhatsAppMessage;
+            clearPendingVoiceAction();
+            openWhatsAppDraft(number, message);
+            status.setText("WhatsApp draft opened. Review it and tap Send when ready.");
+        } else if (answer.equals("cancel") || answer.equals("no") || answer.equals("stop")) {
+            cancelPendingVoiceAction("WhatsApp draft cancelled.");
+        } else {
+            speakActionPrompt("Please say confirm draft to open WhatsApp, or cancel.");
+        }
+    }
+
+    private void requestCallPermissionAndPlaceCall() {
+        if (pendingCallNumber == null) return;
+        if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
+            awaitingCallPermission = true;
+            main.removeCallbacks(wakeRestart);
+            stopRecognition();
+            requestPermissions(new String[]{Manifest.permission.CALL_PHONE}, REQUEST_CALL);
+            return;
+        }
+        placeCall(pendingCallNumber);
+    }
+
+    private void placeCall(String number) {
+        pendingCallNumber = null;
+        Intent intent = new Intent(Intent.ACTION_CALL, Uri.fromParts("tel", number, null));
+        launchExternal(intent, "Android couldn't place this call. Check phone permission and try again.");
+    }
+
+    private boolean hasPendingVoiceAction() {
+        return awaitingCallConfirmation || awaitingWhatsAppMessage || awaitingWhatsAppConfirmation;
+    }
+
+    private void clearPendingVoiceAction() {
+        awaitingCallConfirmation = false;
+        awaitingWhatsAppMessage = false;
+        awaitingWhatsAppConfirmation = false;
+        pendingActionPrompt = null;
+        pendingCallNumber = null;
+        pendingWhatsAppNumber = null;
+        pendingWhatsAppMessage = null;
+    }
+
+    private void cancelPendingVoiceAction(String message) {
+        clearPendingVoiceAction();
+        if (status != null) status.setText(message);
+    }
+
+    private void speakActionPrompt(String prompt) {
+        if (status != null) status.setText(prompt);
+        if (speech == null) {
+            cancelPendingVoiceAction("Speech output isn't available, so no action was taken.");
+            return;
+        }
+        if (!speechReady) {
+            pendingActionPrompt = prompt;
+            speaking = true;
+            return;
+        }
+        if (speech.getEngines().isEmpty()) {
+            cancelPendingVoiceAction("Speech output isn't available, so no action was taken.");
+            return;
+        }
+        speaking = true;
+        int result = speech.speak(prompt, TextToSpeech.QUEUE_FLUSH, null, "olivia-action-confirmation");
+        if (result == TextToSpeech.ERROR) {
+            speaking = false;
+            cancelPendingVoiceAction("I couldn't read the confirmation. No action was taken.");
+        }
+    }
+
+    private void resumeListeningAfterSpeech() {
+        if (!foreground || sending || speaking) return;
+        if (hasPendingVoiceAction()) {
+            main.removeCallbacks(wakeRestart);
+            main.postDelayed(() -> {
+                if (hasPendingVoiceAction() && foreground && !sending && !speaking) startListening();
+            }, 500);
+        } else {
+            restartWakeListening();
+        }
+    }
+
     private void restartWakeListening() {
-        if (!wakeEnabled || !foreground || sending || speaking) return;
+        if (!wakeEnabled || awaitingCallPermission || !foreground || sending || speaking) return;
         main.removeCallbacks(wakeRestart);
         main.postDelayed(wakeRestart, listening ? 700 : 800);
     }
@@ -840,7 +1127,10 @@ public final class MainActivity extends Activity {
 
     private void updateWakeUi() {
         if (wakeButton != null) {
-            wakeButton.setText(wakeEnabled ? "Listening for “Hey Olivia”…" : "Enable “Hey Olivia”");
+            wakeButton.setText(wakeEnabled ? "Hands-free: on" : "Hands-free: off");
+            wakeButton.setContentDescription(wakeEnabled
+                    ? "Turn off foreground hands-free listening"
+                    : "Turn on foreground hands-free listening for Hey Olivia");
             wakeButton.setBackground(rounded(wakeEnabled ? Color.rgb(247, 216, 209) : Color.WHITE, dp(12)));
         }
     }
@@ -934,6 +1224,8 @@ public final class MainActivity extends Activity {
     private void logout() {
         wakeEnabled = false;
         awaitingWakeCommand = false;
+        clearPendingVoiceAction();
+        pendingActionPrompt = null;
         speaking = false;
         pendingSpeech = null;
         spokenResponse = null;
