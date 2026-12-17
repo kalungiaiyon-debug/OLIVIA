@@ -12,6 +12,14 @@ This first step does not sync conversation history: Olivia currently does not sa
 
 On supported browsers, tap **Enable “Hey Olivia”** to use foreground wake-phrase listening. Keep the Olivia page open and visible, allow microphone access, say “Hey Olivia” followed by a request, or say “Hey Olivia” and then speak the request. Listening stops when the app is locked or sent to the background. Browser speech recognition availability and language support vary by device; the browser may process microphone audio using its speech service. This is not an always-on Android wake service.
 
+## Native Android app
+
+The Android client is in `android/`. It connects to the same HTTPS Olivia service, asks for the private access code without saving it, and supports chat, spoken replies, tap-to-talk, and an opt-in foreground-only “Hey Olivia” mode. Android's speech recognition provider processes microphone input according to that provider's privacy policy. Wake listening stops when the app leaves the foreground; this version does not run a background microphone service.
+
+To get an installable debug APK, push the Android project to GitHub. Open the repository's **Actions** tab, choose **Build Olivia Android APK**, and click **Run workflow**. When the workflow completes, open its run and download the **Olivia-android-debug** artifact. Extract the ZIP, copy `app-debug.apk` to your Android phone, and install it. Android may ask you to allow installs from that source.
+
+At first launch, enter the HTTPS Render service URL (for example `https://your-service.onrender.com`) and the same private access code used on the web app. To build locally, open the `android/` folder in Android Studio and install Android SDK Platform 35 when prompted.
+
 ## Deploy on Render
 
 1. Push this folder to a GitHub repository.
