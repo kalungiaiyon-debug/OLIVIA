@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 debug_parse.py
 .env
+**/.gradle/
+**/build/
+Olivia-Android-debug.apk
