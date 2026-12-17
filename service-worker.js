@@ -1,4 +1,4 @@
-const CACHE_NAME = 'olivia-shell-v3';
+const CACHE_NAME = 'olivia-shell-v5';
 const APP_SHELL = ['/', '/manifest.webmanifest', '/app-icon.svg', '/apple-touch-icon.png', '/app-icon-192.png', '/app-icon-512.png'];
 
 self.addEventListener('install', event => {

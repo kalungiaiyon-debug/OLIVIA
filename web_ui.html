@@ -267,6 +267,20 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
 .voice { background: rgba(34, 52, 41, .09); color: #263a2d; }
 .voice:hover:not(:disabled) { background: rgba(34, 52, 41, .16); }
 .voice.listening { background: #f7d8d1; color: #ad3b32; animation: pulse 1.2s ease-in-out infinite; }
+.wake-toggle {
+  min-height: 38px;
+  padding: 0 11px;
+  border: 1px solid rgba(255, 255, 255, .55);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, .72);
+  color: #263a2d;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+.wake-toggle:hover:not(:disabled) { background: #fff; }
+.wake-toggle[aria-pressed="true"] { border-color: #ad3b32; background: #f7d8d1; color: #8d2924; }
+.wake-toggle:disabled { cursor: not-allowed; opacity: .48; }
 .send { background: var(--accent); color: white; }
 .send:hover:not(:disabled) { background: #d85d3b; }
 .composer-note {
@@ -291,6 +305,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
   .message { max-width: 88%; padding: 11px 14px; }
   .composer-wrap { padding: 12px 10px max(12px, env(safe-area-inset-bottom)); }
   .composer-note { font-size: 10px; }
+  .wake-toggle { padding: 0 7px; font-size: 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
@@ -330,6 +345,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
     </section>
     <div class="composer-wrap">
       <form class="composer" id="composer">
+        <button class="wake-toggle" id="wakeToggle" type="button" aria-pressed="false">Enable “Hey Olivia”</button>
         <button class="icon-button voice" id="voice" type="button" aria-label="Start voice input" title="Start voice input">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 15a3.5 3.5 0 0 0 3.5-3.5v-5a3.5 3.5 0 0 0-7 0v5A3.5 3.5 0 0 0 12 15Z" stroke="currentColor" stroke-width="1.8"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3m-3 0h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
@@ -349,6 +365,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
   const messages = document.getElementById('messages');
   const send = document.getElementById('send');
   const voice = document.getElementById('voice');
+  const wakeToggle = document.getElementById('wakeToggle');
   const note = document.getElementById('composerNote');
   const app = document.querySelector('.app');
   const loginScreen = document.getElementById('loginScreen');
@@ -358,6 +375,11 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
   const loginError = document.getElementById('loginError');
   const logout = document.getElementById('logout');
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let recognition = null;
+  let wakeMode = false;
+  let waitingForCommand = false;
+  let sendingMessage = false;
+  let restartTimer = null;
 
   function showLogin(message) {
     app.hidden = true;
@@ -406,6 +428,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
 
   logout.addEventListener('click', async () => {
     logout.disabled = true;
+    disableWakeMode();
     try {
       const response = await fetch('/api/logout', { method: 'POST' });
       if (!response.ok) throw new Error('Could not lock Olivia. Please try again.');
@@ -437,41 +460,141 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
     input.style.height = Math.min(input.scrollHeight, 150) + 'px';
   });
 
+  function setWakeButton(enabled) {
+    wakeToggle.setAttribute('aria-pressed', String(enabled));
+    wakeToggle.textContent = enabled ? 'Listening for “Hey Olivia”…' : 'Enable “Hey Olivia”';
+  }
+
+  function startWakeRecognition() {
+    if (!wakeMode || !recognition || document.visibilityState !== 'visible' || sendingMessage) return;
+    window.clearTimeout(restartTimer);
+    try {
+      recognition.start();
+    } catch (error) {
+      if (error.name !== 'InvalidStateError') {
+        note.textContent = 'Could not start voice recognition. Tap the wake button and try again.';
+      }
+    }
+  }
+
+  function disableWakeMode() {
+    wakeMode = false;
+    waitingForCommand = false;
+    window.clearTimeout(restartTimer);
+    setWakeButton(false);
+    if (recognition) {
+      try {
+        recognition.stop();
+      } catch (error) {
+        if (error.name !== 'InvalidStateError') throw error;
+      }
+    }
+  }
+
   if (Recognition) {
-    const recognition = new Recognition();
+    recognition = new Recognition();
     recognition.lang = navigator.language || 'en-US';
+    recognition.continuous = true;
     recognition.interimResults = false;
     recognition.onstart = () => {
       voice.classList.add('listening');
-      voice.setAttribute('aria-label', 'Listening');
-      note.textContent = 'Listening…';
+      voice.setAttribute('aria-label', wakeMode ? 'Listening for Hey Olivia' : 'Listening');
+      if (wakeMode) {
+        note.textContent = waitingForCommand
+          ? 'Olivia heard you. Ask your question now.'
+          : 'Listening for “Hey Olivia”. Keep this screen open.';
+      } else {
+        note.textContent = 'Listening…';
+      }
     };
     recognition.onend = () => {
       voice.classList.remove('listening');
       voice.setAttribute('aria-label', 'Start voice input');
-      note.textContent = 'Enter to send · Shift + Enter for a new line';
+      if (wakeMode && document.visibilityState === 'visible' && !sendingMessage) {
+        restartTimer = window.setTimeout(startWakeRecognition, 500);
+      } else if (!wakeMode) {
+        note.textContent = 'Enter to send · Shift + Enter for a new line';
+      }
     };
     recognition.onerror = event => {
-      note.textContent = event.error === 'not-allowed'
-        ? 'Allow microphone access to use voice input.'
-        : 'Voice input is unavailable right now.';
+      const errorMessages = {
+        'not-allowed': 'Allow microphone access to use voice input.',
+        'service-not-allowed': 'The browser blocked microphone access.',
+        'audio-capture': 'No microphone is available.',
+        network: 'Voice recognition needs a working internet connection.'
+      };
+      note.textContent = errorMessages[event.error] || 'Voice input is unavailable right now.';
+      if (wakeMode && ['not-allowed', 'service-not-allowed', 'audio-capture'].includes(event.error)) {
+        wakeMode = false;
+        waitingForCommand = false;
+        setWakeButton(false);
+      }
     };
     recognition.onresult = event => {
-      input.value = event.results[0][0].transcript;
+      const transcript = event.results[event.results.length - 1][0].transcript.trim();
+      if (wakeMode) {
+        if (waitingForCommand) {
+          waitingForCommand = false;
+          input.value = transcript.replace(/^\s*(?:hey\s+)?olivia[\s,.:;!?-]*/i, '').trim() || transcript;
+        } else {
+          const wakeMatch = transcript.match(/\b(?:hey\s+)?olivia\b/i);
+          if (!wakeMatch) return;
+          input.value = transcript.slice(wakeMatch.index + wakeMatch[0].length).trim().replace(/^[,.:;!?-]+\s*/, '');
+          if (!input.value) {
+            waitingForCommand = true;
+            note.textContent = 'Olivia heard you. Ask your question now.';
+            return;
+          }
+        }
+        input.dispatchEvent(new Event('input'));
+        sendingMessage = true;
+        recognition.stop();
+        form.requestSubmit();
+        return;
+      }
+      input.value = transcript;
       input.dispatchEvent(new Event('input'));
       form.requestSubmit();
     };
-    voice.addEventListener('click', () => recognition.start());
+    voice.addEventListener('click', () => {
+      if (wakeMode) {
+        disableWakeMode();
+        note.textContent = 'Wake phrase off. Enter to send · Shift + Enter for a new line';
+        return;
+      }
+      try {
+        recognition.start();
+      } catch (error) {
+        note.textContent = error.name === 'InvalidStateError'
+          ? 'Voice recognition is already running.'
+          : 'Could not start voice recognition. Please try again.';
+      }
+    });
+    wakeToggle.addEventListener('click', () => {
+      if (wakeMode) {
+        disableWakeMode();
+        note.textContent = 'Wake phrase off. Enter to send · Shift + Enter for a new line';
+        return;
+      }
+      wakeMode = true;
+      waitingForCommand = false;
+      setWakeButton(true);
+      note.textContent = 'Starting microphone…';
+      startWakeRecognition();
+    });
   } else {
     voice.disabled = true;
     voice.title = 'Voice input is not supported by this browser';
     voice.setAttribute('aria-label', 'Voice input is not supported');
+    wakeToggle.disabled = true;
+    wakeToggle.title = 'Wake phrase is not supported by this browser';
   }
 
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const text = input.value.trim();
     if (!text || send.disabled) return;
+    sendingMessage = true;
     clearWelcome();
     input.value = '';
     input.style.height = 'auto';
@@ -493,7 +616,23 @@ button:focus-visible, textarea:focus-visible, input:focus-visible {
       pending.textContent = 'Error: ' + error.message;
     } finally {
       send.disabled = false;
+      sendingMessage = false;
       input.focus();
+      if (wakeMode) restartTimer = window.setTimeout(startWakeRecognition, 500);
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!wakeMode) return;
+    if (document.visibilityState === 'hidden') {
+      window.clearTimeout(restartTimer);
+      try {
+        recognition.stop();
+      } catch (error) {
+        if (error.name !== 'InvalidStateError') throw error;
+      }
+    } else {
+      startWakeRecognition();
     }
   });
 

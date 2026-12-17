@@ -10,6 +10,8 @@ Set `OLIVIA_ACCESS_CODE` in the Render dashboard to a long, unique passphrase an
 
 This first step does not sync conversation history: Olivia currently does not save chats. Cloud-synced history and preferences need a persistent database and will be a later setup step. The app shell may load offline after installation, but sending messages still requires an internet connection.
 
+On supported browsers, tap **Enable “Hey Olivia”** to use foreground wake-phrase listening. Keep the Olivia page open and visible, allow microphone access, say “Hey Olivia” followed by a request, or say “Hey Olivia” and then speak the request. Listening stops when the app is locked or sent to the background. Browser speech recognition availability and language support vary by device; the browser may process microphone audio using its speech service. This is not an always-on Android wake service.
+
 ## Deploy on Render
 
 1. Push this folder to a GitHub repository.
