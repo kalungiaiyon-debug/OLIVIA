@@ -7,6 +7,7 @@ import android.app.TimePickerDialog;
 import android.app.role.RoleManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
@@ -17,10 +18,12 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Build;
+import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
+import android.provider.Settings;
 import android.telephony.PhoneNumberUtils;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
@@ -28,6 +31,7 @@ import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.text.InputType;
+import android.text.format.DateFormat;
 import android.view.Gravity;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
@@ -53,6 +57,7 @@ import java.net.CookieStore;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
+import java.util.Date;
 import java.util.Collections;
 import java.util.List;
 import java.nio.charset.StandardCharsets;
@@ -69,6 +74,9 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_OPEN_FILE = 42;
     private static final int REQUEST_CALL = 43;
     private static final int REQUEST_ASSISTANT_ROLE = 44;
+    private static final int REQUEST_OPEN_AUDIO = 45;
+    private static final int REQUEST_OPEN_IMAGE = 46;
+    private static final int REQUEST_BRIGHTNESS_SETTINGS = 47;
     static final String EXTRA_START_VOICE_TOKEN = "com.olivia.assistant.START_VOICE_TOKEN";
     private static final int INK = Color.rgb(29, 41, 34);
     private static final int MUTED = Color.rgb(100, 113, 104);
@@ -93,6 +101,7 @@ public final class MainActivity extends Activity {
     private Button speakButton;
     private Button tasksButton;
     private Button lockButton;
+    private TextView wakeFace;
     private SpeechRecognizer recognizer;
     private TextToSpeech speech;
     private String baseUrl = "";
@@ -114,6 +123,11 @@ public final class MainActivity extends Activity {
     private boolean awaitingCallPermission;
     private boolean awaitingWhatsAppMessage;
     private boolean awaitingWhatsAppConfirmation;
+    private Boolean pendingBrightnessIncrease;
+    private boolean pendingBrightnessVoiceReply;
+    private final Runnable hideWakeFace = () -> {
+        if (wakeFace != null) wakeFace.setVisibility(View.GONE);
+    };
     private final Runnable wakeRestart = () -> {
         if (wakeEnabled && !awaitingCallPermission && foreground && !sending && !speaking) startListening();
     };
@@ -375,6 +389,12 @@ public final class MainActivity extends Activity {
         status = text("Ready to chat", 13, MUTED);
         root.addView(status, marginParams(-1, -2, 0, 0, 0, dp(8)));
 
+        wakeFace = text("😊", 44, INK);
+        wakeFace.setGravity(Gravity.CENTER);
+        wakeFace.setContentDescription("Olivia heard the wake phrase");
+        wakeFace.setVisibility(View.GONE);
+        root.addView(wakeFace, marginParams(-1, dp(64), 0, 0, 0, dp(4)));
+
         messageScroll = new ScrollView(this);
         messageList = new LinearLayout(this);
         messageList.setOrientation(LinearLayout.VERTICAL);
@@ -434,7 +454,17 @@ public final class MainActivity extends Activity {
                 "Open the phone dialer",
                 "Choose and open a file",
                 "Prepare a WhatsApp message",
-                "Set Olivia as device assistant"
+                "Set Olivia as device assistant",
+                "Read battery status",
+                "Tell the time",
+                "Internet and Wi-Fi settings",
+                "Bluetooth settings",
+                "Increase brightness",
+                "Decrease brightness",
+                "Play music online",
+                "Choose local music",
+                "Show a photo",
+                "Go to Home screen"
         };
         new AlertDialog.Builder(this)
                 .setTitle("What should Olivia do?")
@@ -466,6 +496,36 @@ public final class MainActivity extends Activity {
                             break;
                         case 8:
                             requestAssistantRole();
+                            break;
+                        case 9:
+                            reportDeviceInfo(readBatteryStatus(), false);
+                            break;
+                        case 10:
+                            reportDeviceInfo("It is " + DateFormat.getTimeFormat(this).format(new Date()) + ".", false);
+                            break;
+                        case 11:
+                            openInternetSettings();
+                            break;
+                        case 12:
+                            openBluetoothSettings();
+                            break;
+                        case 13:
+                            adjustBrightness(true, false);
+                            break;
+                        case 14:
+                            adjustBrightness(false, false);
+                            break;
+                        case 15:
+                            playOnlineMusic("");
+                            break;
+                        case 16:
+                            chooseDocument("audio/*", REQUEST_OPEN_AUDIO);
+                            break;
+                        case 17:
+                            chooseDocument("image/*", REQUEST_OPEN_IMAGE);
+                            break;
+                        case 18:
+                            goToHomeScreen();
                             break;
                         default:
                             break;
@@ -735,11 +795,15 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseFile() {
+        chooseDocument("*/*", REQUEST_OPEN_FILE);
+    }
+
+    private void chooseDocument(String mimeType, int requestCode) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("*/*");
+        intent.setType(mimeType);
         try {
-            startActivityForResult(intent, REQUEST_OPEN_FILE);
+            startActivityForResult(intent, requestCode);
         } catch (android.content.ActivityNotFoundException ex) {
             showMessage("No Android file picker is available.");
         }
@@ -758,7 +822,20 @@ public final class MainActivity extends Activity {
                     : "No assistant change was made.");
             return;
         }
-        if (requestCode != REQUEST_OPEN_FILE || resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (requestCode == REQUEST_BRIGHTNESS_SETTINGS) {
+            Boolean increase = pendingBrightnessIncrease;
+            boolean fromVoice = pendingBrightnessVoiceReply;
+            pendingBrightnessIncrease = null;
+            pendingBrightnessVoiceReply = false;
+            if (increase != null) {
+                if (Settings.System.canWrite(this)) adjustBrightness(increase, fromVoice);
+                else reportDeviceInfo("Brightness permission was not granted.", fromVoice);
+            }
+            return;
+        }
+        if ((requestCode != REQUEST_OPEN_FILE && requestCode != REQUEST_OPEN_AUDIO
+                && requestCode != REQUEST_OPEN_IMAGE) || resultCode != RESULT_OK
+                || data == null || data.getData() == null) return;
         Uri selectedFile = data.getData();
         Intent open = new Intent(Intent.ACTION_VIEW)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -963,6 +1040,9 @@ public final class MainActivity extends Activity {
     }
 
     private void handleTranscript(String transcript) {
+        if (java.util.regex.Pattern.compile("(?i)^\\s*(?:hey\\s+)?olivia\\b").matcher(transcript).find()) {
+            showWakeSmile();
+        }
         if (awaitingCallConfirmation) {
             handleCallConfirmation(transcript);
             return;
@@ -1010,7 +1090,7 @@ public final class MainActivity extends Activity {
             spoken = removeWakePhrase(spoken);
         }
 
-        if (handleLocalVoiceCommand(spoken)) return;
+        if (handleLocalCommand(spoken, true)) return;
         composer.setText(spoken);
         sendMessage(spoken);
     }
@@ -1019,8 +1099,9 @@ public final class MainActivity extends Activity {
         return transcript.replaceFirst("(?i)^\\s*(?:hey\\s+)?olivia[\\s,.:;!?-]*", "").trim();
     }
 
-    private boolean handleLocalVoiceCommand(String command) {
+    private boolean handleLocalCommand(String command, boolean fromVoice) {
         String normalized = command.toLowerCase(Locale.ROOT).replaceAll("[.!?,]+$", "").trim();
+        if (!fromVoice && !isTypedDeviceCommand(normalized)) return false;
         if ((normalized.startsWith("turn ") || normalized.startsWith("switch ")
                 || normalized.startsWith("enable ") || normalized.startsWith("start ")
                 || normalized.startsWith("activate ") || normalized.startsWith("disable ")
@@ -1057,13 +1138,77 @@ public final class MainActivity extends Activity {
             return true;
         }
 
+        if (normalized.matches("(?:what(?:'s| is) )?(?:the )?time(?: right now)?")
+                || normalized.equals("tell me the time")) {
+            reportDeviceInfo("It is " + DateFormat.getTimeFormat(this).format(new Date()) + ".", fromVoice);
+            return true;
+        }
+
+        if (normalized.contains("battery") || normalized.equals("how much charge is left")) {
+            reportDeviceInfo(readBatteryStatus(), fromVoice);
+            return true;
+        }
+
+        java.util.regex.Matcher brightness = java.util.regex.Pattern
+                .compile("(?i)^(?:turn )?(up|down|increase|decrease|raise|lower) (?:the )?brightness$")
+                .matcher(command.trim());
+        if (brightness.matches()) {
+            boolean increase = brightness.group(1).equalsIgnoreCase("up")
+                    || brightness.group(1).equalsIgnoreCase("increase")
+                    || brightness.group(1).equalsIgnoreCase("raise");
+            adjustBrightness(increase, fromVoice);
+            return true;
+        }
+
+        if (normalized.matches("(?:(?:turn|switch|toggle) )?(?:wi-?fi|internet|mobile data|cellular data)(?: (?:on|off))?")) {
+            openInternetSettings();
+            return true;
+        }
+        if (normalized.matches("(?:(?:turn|switch|toggle) )?bluetooth(?: (?:on|off))?")) {
+            openBluetoothSettings();
+            return true;
+        }
+
+        if (normalized.equals("play local music") || normalized.equals("play music from my phone")
+                || normalized.equals("play a song from my phone")) {
+            chooseDocument("audio/*", REQUEST_OPEN_AUDIO);
+            return true;
+        }
+        if (normalized.equals("show a photo") || normalized.equals("show me a photo")
+                || normalized.equals("display a photo") || normalized.equals("open a picture")) {
+            chooseDocument("image/*", REQUEST_OPEN_IMAGE);
+            return true;
+        }
+        if (normalized.equals("play music") || normalized.equals("play some music")
+                || normalized.equals("play music online")) {
+            playOnlineMusic("");
+            return true;
+        }
+        java.util.regex.Matcher playMusic = java.util.regex.Pattern
+                .compile("(?i)^play\\s+(.+)$")
+                .matcher(command.trim());
+        if (playMusic.matches()) {
+            playOnlineMusic(playMusic.group(1));
+            return true;
+        }
+
+        if (normalized.equals("go home") || normalized.equals("go to home screen")
+                || normalized.equals("show home screen")) {
+            goToHomeScreen();
+            return true;
+        }
+        if (normalized.startsWith("close ") || normalized.startsWith("force stop ")) {
+            reportDeviceInfo("Android doesn't let regular apps force-close other apps. You can say “go home” to leave the current screen.", fromVoice);
+            return true;
+        }
+
         java.util.regex.Matcher openApp = java.util.regex.Pattern
                 .compile("(?i)^(?:please\\s+)?open\\s+(?:app\\s+)?(.+)$")
                 .matcher(command.trim());
         if (openApp.matches()) {
             String target = openApp.group(1).trim();
-            if (looksLikeWebsite(target)) openWebsiteFromVoice(target);
-            else openAppFromVoice(target);
+            if (looksLikeWebsite(target)) openWebsiteFromVoice(target, fromVoice);
+            else openAppFromVoice(target, fromVoice);
             return true;
         }
 
@@ -1075,14 +1220,45 @@ public final class MainActivity extends Activity {
             return true;
         }
 
-        if (normalized.matches("(?:(?:turn|set) )?volume (?:up|higher|down|lower)")) {
-            adjustMediaVolume(normalized.endsWith("up") || normalized.endsWith("higher"));
+        if (normalized.matches("(?:(?:turn|set) )?(?:the )?volume (?:up|higher|down|lower)")
+                || normalized.matches("(?:increase|raise|decrease|lower) (?:the )?volume")
+                || normalized.matches("turn (?:up|down) (?:the )?volume")) {
+            boolean increase = normalized.endsWith("up") || normalized.endsWith("higher")
+                    || normalized.startsWith("increase ") || normalized.startsWith("raise ")
+                    || normalized.matches("turn up .*volume");
+            adjustMediaVolume(increase);
             return true;
         }
         return false;
     }
 
-    private void openAppFromVoice(String query) {
+    private boolean isTypedDeviceCommand(String command) {
+        return command.startsWith("open ")
+                || command.startsWith("close ")
+                || command.startsWith("force stop ")
+                || command.contains("battery")
+                || command.matches("(?:what(?:'s| is) )?(?:the )?time(?: right now)?")
+                || command.equals("tell me the time")
+                || command.matches("(?:turn )?(?:up|down|increase|decrease|raise|lower) (?:the )?brightness")
+                || command.matches("(?:(?:turn|switch|toggle) )?(?:wi-?fi|internet|mobile data|cellular data)(?: (?:on|off))?")
+                || command.matches("(?:(?:turn|switch|toggle) )?bluetooth(?: (?:on|off))?")
+                || command.equals("play local music")
+                || command.equals("play music from my phone")
+                || command.equals("play a song from my phone")
+                || command.equals("show a photo")
+                || command.equals("show me a photo")
+                || command.equals("display a photo")
+                || command.equals("open a picture")
+                || command.startsWith("play ")
+                || command.equals("go home")
+                || command.equals("go to home screen")
+                || command.equals("show home screen")
+                || command.matches("(?:(?:turn|set) )?(?:the )?volume (?:up|higher|down|lower)")
+                || command.matches("(?:increase|raise|decrease|lower) (?:the )?volume")
+                || command.matches("turn (?:up|down) (?:the )?volume");
+    }
+
+    private void openAppFromVoice(String query, boolean fromVoice) {
         Intent launcherQuery = new Intent(Intent.ACTION_MAIN);
         launcherQuery.addCategory(Intent.CATEGORY_LAUNCHER);
         List<ResolveInfo> installed = getPackageManager().queryIntentActivities(
@@ -1111,7 +1287,7 @@ public final class MainActivity extends Activity {
                     .setNegativeButton("Cancel", null)
                     .show();
         } else {
-            showMessage("I couldn't find an installed app named " + query + ".");
+            reportDeviceInfo("I couldn't find an installed app named " + query + ".", fromVoice);
         }
     }
 
@@ -1122,11 +1298,11 @@ public final class MainActivity extends Activity {
         launchExternal(launch, "Android couldn't open " + app.loadLabel(getPackageManager()) + ".");
     }
 
-    private void openWebsiteFromVoice(String address) {
+    private void openWebsiteFromVoice(String address, boolean fromVoice) {
         Uri uri = Uri.parse(address.contains("://") ? address : "https://" + address);
         String scheme = uri.getScheme();
         if (uri.getHost() == null || !("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))) {
-            showMessage("Say a valid website address using http or https.");
+            reportDeviceInfo("Say a valid website address using http or https.", fromVoice);
             return;
         }
         launchExternal(new Intent(Intent.ACTION_VIEW, uri), "No browser app is available to open this website.");
@@ -1156,6 +1332,94 @@ public final class MainActivity extends Activity {
                 increase ? AudioManager.ADJUST_RAISE : AudioManager.ADJUST_LOWER,
                 AudioManager.FLAG_SHOW_UI);
         status.setText(increase ? "Media volume increased." : "Media volume decreased.");
+    }
+
+    private void showWakeSmile() {
+        if (wakeFace == null) return;
+        main.removeCallbacks(hideWakeFace);
+        wakeFace.setAlpha(1f);
+        wakeFace.setScaleX(1f);
+        wakeFace.setScaleY(1f);
+        wakeFace.setVisibility(View.VISIBLE);
+        wakeFace.animate().scaleX(1.15f).scaleY(1.15f).setDuration(180).withEndAction(() ->
+                wakeFace.animate().scaleX(1f).scaleY(1f).setDuration(180).start()).start();
+        main.postDelayed(hideWakeFace, 2200);
+    }
+
+    private void reportDeviceInfo(String message, boolean fromVoice) {
+        if (status != null) status.setText(message);
+        spokenResponse = message;
+        if (speakButton != null) speakButton.setEnabled(true);
+        if (fromVoice) speakReply(message);
+    }
+
+    private String readBatteryStatus() {
+        Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (battery == null) return "Battery status is unavailable.";
+        int level = battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = battery.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+        if (level < 0 || scale <= 0) return "Battery status is unavailable.";
+        int percent = Math.round(level * 100f / scale);
+        int plugged = battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+        return "Battery is at " + percent + " percent"
+                + (plugged == 0 ? "." : " and is charging.");
+    }
+
+    private void openInternetSettings() {
+        Intent intent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? new Intent(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
+                : new Intent(Settings.ACTION_WIRELESS_SETTINGS);
+        launchExternal(intent, "Android couldn't open internet settings.");
+    }
+
+    private void openBluetoothSettings() {
+        launchExternal(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS),
+                "Android couldn't open Bluetooth settings.");
+    }
+
+    private void adjustBrightness(boolean increase, boolean fromVoice) {
+        if (!Settings.System.canWrite(this)) {
+            confirm("Allow brightness control",
+                    "Android requires permission to change system brightness. Open the system permission screen?",
+                    () -> {
+                        pendingBrightnessIncrease = increase;
+                        pendingBrightnessVoiceReply = fromVoice;
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                                Uri.parse("package:" + getPackageName()));
+                        try {
+                            startActivityForResult(intent, REQUEST_BRIGHTNESS_SETTINGS);
+                        } catch (android.content.ActivityNotFoundException ex) {
+                            pendingBrightnessIncrease = null;
+                            pendingBrightnessVoiceReply = false;
+                            reportDeviceInfo("Android couldn't open the brightness permission screen.", fromVoice);
+                        }
+                    });
+            return;
+        }
+        try {
+            int current = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
+            int next = Math.max(20, Math.min(255, current + (increase ? 35 : -35)));
+            if (!Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, next)) {
+                reportDeviceInfo("Android didn't accept the brightness change.", fromVoice);
+                return;
+            }
+            reportDeviceInfo(increase ? "Brightness increased." : "Brightness decreased.", fromVoice);
+        } catch (SecurityException ex) {
+            reportDeviceInfo("Android denied permission to change brightness.", fromVoice);
+        }
+    }
+
+    private void playOnlineMusic(String query) {
+        String url = query == null || query.trim().isEmpty()
+                ? "https://music.youtube.com/"
+                : "https://music.youtube.com/search?q=" + Uri.encode(query.trim());
+        launchExternal(new Intent(Intent.ACTION_VIEW, Uri.parse(url)),
+                "No browser or music app is available to play online music.");
+    }
+
+    private void goToHomeScreen() {
+        launchExternal(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                "Android couldn't open the Home screen.");
     }
 
     private void setHandsFreeMode(boolean enabled) {
@@ -1315,6 +1579,10 @@ public final class MainActivity extends Activity {
     private void sendMessage(String rawText) {
         String message = rawText.trim();
         if (message.isEmpty() || sending) return;
+        if (handleLocalCommand(message, false)) {
+            composer.setText("");
+            return;
+        }
         sending = true;
         stopRecognition();
         composer.setText("");
