@@ -1,3 +1,4 @@
 <voice-interaction-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:sessionService="com.olivia.assistant.OliviaVoiceInteractionSessionService"
+    android:sessionService="com.olivia.assistant/com.olivia.assistant.OliviaVoiceInteractionSessionService"
+    android:recognitionService="com.olivia.assistant/com.olivia.assistant.OliviaRecognitionService"
     android:supportsAssist="false" />
