@@ -77,7 +77,11 @@ public final class MainActivity extends Activity {
     private static final int REQUEST_OPEN_AUDIO = 45;
     private static final int REQUEST_OPEN_IMAGE = 46;
     private static final int REQUEST_BRIGHTNESS_SETTINGS = 47;
+    private static final int REQUEST_BACKGROUND_AUDIO = 48;
+    private static final int REQUEST_BACKGROUND_NOTIFICATIONS = 49;
     static final String EXTRA_START_VOICE_TOKEN = "com.olivia.assistant.START_VOICE_TOKEN";
+    static final String EXTRA_WAKE_DETECTED = "com.olivia.assistant.WAKE_DETECTED";
+    static final String PREF_BACKGROUND_WAKE_ENABLED = "background_wake_enabled";
     private static final int INK = Color.rgb(29, 41, 34);
     private static final int MUTED = Color.rgb(100, 113, 104);
     private static final int ACCENT = Color.rgb(232, 107, 71);
@@ -101,6 +105,7 @@ public final class MainActivity extends Activity {
     private Button speakButton;
     private Button tasksButton;
     private Button lockButton;
+    private Button backgroundWakeButton;
     private TextView wakeFace;
     private SpeechRecognizer recognizer;
     private TextToSpeech speech;
@@ -119,6 +124,7 @@ public final class MainActivity extends Activity {
     private boolean speaking;
     private boolean speechReady;
     private boolean startVoiceOnNextChat;
+    private boolean startWakeSmileOnNextChat;
     private boolean awaitingCallConfirmation;
     private boolean awaitingCallPermission;
     private boolean awaitingWhatsAppMessage;
@@ -141,6 +147,7 @@ public final class MainActivity extends Activity {
         java.net.CookieHandler.setDefault(cookies);
         preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
         startVoiceOnNextChat = consumeAssistantVoiceToken(getIntent());
+        startWakeSmileOnNextChat = getIntent().getBooleanExtra(EXTRA_WAKE_DETECTED, false);
         baseUrl = preferences.getString(PREF_URL, "");
         speech = new TextToSpeech(this, result -> {
             if (result == TextToSpeech.SUCCESS) {
@@ -206,6 +213,7 @@ public final class MainActivity extends Activity {
             main.postDelayed(this::startAssistantVoiceInput, 250);
         }
         if (wakeEnabled && !awaitingCallPermission) restartWakeListening();
+        updateBackgroundWakeUi();
     }
 
     @Override
@@ -214,6 +222,11 @@ public final class MainActivity extends Activity {
         setIntent(intent);
         if (consumeAssistantVoiceToken(intent)) {
             startVoiceOnNextChat = true;
+            startWakeSmileOnNextChat = intent.getBooleanExtra(EXTRA_WAKE_DETECTED, false);
+            if (startWakeSmileOnNextChat && wakeFace != null) {
+                showWakeSmile();
+                startWakeSmileOnNextChat = false;
+            }
             if (composer != null) main.postDelayed(this::startAssistantVoiceInput, 250);
         }
     }
@@ -223,6 +236,7 @@ public final class MainActivity extends Activity {
         String expected = preferences.getString(PREF_ASSISTANT_TOKEN, null);
         if (supplied == null || expected == null || !expected.equals(supplied)) return false;
         preferences.edit().remove(PREF_ASSISTANT_TOKEN).apply();
+        stopService(new Intent(this, OliviaBackgroundWakeService.class));
         return true;
     }
 
@@ -418,6 +432,12 @@ public final class MainActivity extends Activity {
         voiceButton.setOnClickListener(view -> startTapToTalk());
         root.addView(voiceControls, marginParams(-1, -2, 0, dp(8), 0, dp(6)));
 
+        backgroundWakeButton = button("Background listening: off");
+        backgroundWakeButton.setContentDescription(
+                "Start optional background wake listening with a persistent microphone notification");
+        backgroundWakeButton.setOnClickListener(view -> toggleBackgroundWakeService());
+        root.addView(backgroundWakeButton, marginParams(-1, dp(42), 0, 0, 0, dp(8)));
+
         LinearLayout composerRow = new LinearLayout(this);
         composerRow.setGravity(Gravity.CENTER_VERTICAL);
         composer = new EditText(this);
@@ -441,6 +461,11 @@ public final class MainActivity extends Activity {
         root.addView(composerRow);
         setContentView(root);
         updateWakeUi();
+        updateBackgroundWakeUi();
+        if (startWakeSmileOnNextChat) {
+            showWakeSmile();
+            startWakeSmileOnNextChat = false;
+        }
         if (startVoiceOnNextChat) main.postDelayed(this::startAssistantVoiceInput, 250);
     }
 
@@ -912,6 +937,9 @@ public final class MainActivity extends Activity {
             updateWakeUi();
             return;
         }
+        if (preferences.getBoolean(PREF_BACKGROUND_WAKE_ENABLED, false)) {
+            stopBackgroundWakeService();
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             status.setText("Speech recognition is not available on this device.");
             return;
@@ -930,6 +958,9 @@ public final class MainActivity extends Activity {
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             status.setText("Speech recognition is not available on this device.");
             return;
+        }
+        if (preferences.getBoolean(PREF_BACKGROUND_WAKE_ENABLED, false)) {
+            stopBackgroundWakeService();
         }
         wakeEnabled = false;
         awaitingWakeCommand = false;
@@ -952,6 +983,22 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_BACKGROUND_NOTIFICATIONS) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                toggleBackgroundWakeService();
+            } else if (status != null) {
+                status.setText("Notification permission is required to show background listening status.");
+            }
+            return;
+        }
+        if (requestCode == REQUEST_BACKGROUND_AUDIO) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                confirmBackgroundWakeStart();
+            } else if (status != null) {
+                status.setText("Microphone permission is required for background wake listening.");
+            }
+            return;
+        }
         if (requestCode == REQUEST_CALL) {
             awaitingCallPermission = false;
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
@@ -971,6 +1018,83 @@ public final class MainActivity extends Activity {
             status.setText("Microphone permission is needed for hands-free listening.");
             updateWakeUi();
         }
+    }
+
+    private void toggleBackgroundWakeService() {
+        if (preferences.getBoolean(PREF_BACKGROUND_WAKE_ENABLED, false)) {
+            stopBackgroundWakeService();
+            if (status != null) status.setText("Background wake listening stopped.");
+            return;
+        }
+        if (hasPendingVoiceAction()) {
+            showMessage("Finish or cancel the current voice action before enabling background listening.");
+            return;
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            showMessage("Speech recognition is not available on this device.");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    REQUEST_BACKGROUND_NOTIFICATIONS);
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_BACKGROUND_AUDIO);
+            return;
+        }
+        confirmBackgroundWakeStart();
+    }
+
+    private void confirmBackgroundWakeStart() {
+        confirm("Enable background listening?",
+                "Olivia will keep the microphone active and show a persistent notification. This uses battery, speech recognition may use your device's speech provider, and Android or your phone manufacturer can pause or stop listening.",
+                this::startBackgroundWakeService);
+    }
+
+    private void startBackgroundWakeService() {
+        if (wakeEnabled) {
+            wakeEnabled = false;
+            awaitingWakeCommand = false;
+            main.removeCallbacks(wakeRestart);
+            stopRecognition();
+            updateWakeUi();
+        }
+        Intent service = new Intent(this, OliviaBackgroundWakeService.class)
+                .setAction(OliviaBackgroundWakeService.ACTION_START);
+        try {
+            preferences.edit().putBoolean(PREF_BACKGROUND_WAKE_ENABLED, true).apply();
+            startForegroundService(service);
+            updateBackgroundWakeUi();
+            status.setText("Starting background wake listening…");
+        } catch (IllegalStateException ex) {
+            preferences.edit().putBoolean(PREF_BACKGROUND_WAKE_ENABLED, false).apply();
+            updateBackgroundWakeUi();
+            status.setText("Android blocked background listening. Keep Olivia open and try again.");
+        } catch (SecurityException ex) {
+            preferences.edit().putBoolean(PREF_BACKGROUND_WAKE_ENABLED, false).apply();
+            updateBackgroundWakeUi();
+            status.setText("Android denied permission to start microphone listening.");
+        }
+    }
+
+    private void stopBackgroundWakeService() {
+        stopService(new Intent(this, OliviaBackgroundWakeService.class));
+        if (preferences != null) {
+            preferences.edit().putBoolean(PREF_BACKGROUND_WAKE_ENABLED, false).apply();
+        }
+        updateBackgroundWakeUi();
+    }
+
+    private void updateBackgroundWakeUi() {
+        if (backgroundWakeButton == null || preferences == null) return;
+        boolean enabled = preferences.getBoolean(PREF_BACKGROUND_WAKE_ENABLED, false);
+        backgroundWakeButton.setText(enabled ? "Background listening: on" : "Background listening: off");
+        backgroundWakeButton.setContentDescription(enabled
+                ? "Stop optional background wake listening"
+                : "Start optional background wake listening with a persistent microphone notification");
     }
 
     private void startListening() {
@@ -1668,6 +1792,7 @@ public final class MainActivity extends Activity {
 
     private void logout() {
         wakeEnabled = false;
+        stopBackgroundWakeService();
         awaitingWakeCommand = false;
         clearPendingVoiceAction();
         pendingActionPrompt = null;
