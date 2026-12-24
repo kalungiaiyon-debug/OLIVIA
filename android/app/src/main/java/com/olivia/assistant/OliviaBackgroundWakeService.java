@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -23,10 +24,10 @@ import java.util.regex.Pattern;
 public final class OliviaBackgroundWakeService extends Service {
     static final String ACTION_START = "com.olivia.assistant.action.START_BACKGROUND_WAKE";
     static final String ACTION_STOP = "com.olivia.assistant.action.STOP_BACKGROUND_WAKE";
-    private static final String CHANNEL_ID = "olivia_background_wake";
+    static final String CHANNEL_ID = "olivia_background_wake";
     private static final int NOTIFICATION_ID = 712;
     private static final int MAX_RETRIES = 5;
-    private static final Pattern WAKE_PHRASE = Pattern.compile("(?i)\\b(?:hey\\s+)?olivia\\b");
+    private static final Pattern WAKE_PHRASE = Pattern.compile("(?i)^\\s*(?:hey\\s+)?olivia\\b");
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private SpeechRecognizer recognizer;
@@ -55,7 +56,22 @@ public final class OliviaBackgroundWakeService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        startForeground(NOTIFICATION_ID, buildNotification(false));
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, buildNotification(false),
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+            } else {
+                startForeground(NOTIFICATION_ID, buildNotification(false));
+            }
+        } catch (IllegalArgumentException | SecurityException ex) {
+            getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).edit()
+                    .putBoolean(MainActivity.PREF_BACKGROUND_WAKE_ENABLED, false)
+                    .putString(MainActivity.PREF_BACKGROUND_WAKE_ERROR,
+                            "Android couldn't start background microphone listening. Check Olivia's permissions and app battery settings.")
+                    .apply();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
             waitingForUser = true;
             updateNotification(false, "Speech recognition is unavailable. Tap to open Olivia.");

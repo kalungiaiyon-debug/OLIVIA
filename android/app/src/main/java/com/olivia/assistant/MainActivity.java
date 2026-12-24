@@ -3,6 +3,7 @@ package com.olivia.assistant;
 import android.Manifest;
 import android.app.AlertDialog;
 import android.app.Activity;
+import android.app.NotificationManager;
 import android.app.TimePickerDialog;
 import android.app.role.RoleManager;
 import android.content.Context;
@@ -11,6 +12,7 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.pm.ServiceInfo;
 import android.media.AudioManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -21,6 +23,7 @@ import android.os.Build;
 import android.os.BatteryManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.AlarmClock;
 import android.provider.CalendarContract;
 import android.provider.Settings;
@@ -82,6 +85,7 @@ public final class MainActivity extends Activity {
     static final String EXTRA_START_VOICE_TOKEN = "com.olivia.assistant.START_VOICE_TOKEN";
     static final String EXTRA_WAKE_DETECTED = "com.olivia.assistant.WAKE_DETECTED";
     static final String PREF_BACKGROUND_WAKE_ENABLED = "background_wake_enabled";
+    static final String PREF_BACKGROUND_WAKE_ERROR = "background_wake_error";
     private static final int INK = Color.rgb(29, 41, 34);
     private static final int MUTED = Color.rgb(100, 113, 104);
     private static final int ACCENT = Color.rgb(232, 107, 71);
@@ -214,6 +218,7 @@ public final class MainActivity extends Activity {
         }
         if (wakeEnabled && !awaitingCallPermission) restartWakeListening();
         updateBackgroundWakeUi();
+        reportBackgroundWakeErrorIfAny();
     }
 
     @Override
@@ -489,7 +494,8 @@ public final class MainActivity extends Activity {
                 "Play music online",
                 "Choose local music",
                 "Show a photo",
-                "Go to Home screen"
+                "Go to Home screen",
+                "Device compatibility and setup"
         };
         new AlertDialog.Builder(this)
                 .setTitle("What should Olivia do?")
@@ -552,6 +558,9 @@ public final class MainActivity extends Activity {
                         case 18:
                             goToHomeScreen();
                             break;
+                        case 19:
+                            showDeviceSetup();
+                            break;
                         default:
                             break;
                     }
@@ -585,6 +594,89 @@ public final class MainActivity extends Activity {
                         showMessage("Android couldn't open the assistant-role settings.");
                     }
                 });
+    }
+
+    private void showDeviceSetup() {
+        String manufacturer = Build.MANUFACTURER == null ? "Unknown" : Build.MANUFACTURER.trim();
+        String model = Build.MODEL == null ? "Unknown model" : Build.MODEL.trim();
+        StringBuilder report = new StringBuilder()
+                .append("Detected device: ").append(manufacturer).append(' ').append(model)
+                .append("\nAndroid ").append(Build.VERSION.RELEASE)
+                .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n\n");
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            RoleManager roleManager = getSystemService(RoleManager.class);
+            if (roleManager == null || !roleManager.isRoleAvailable(RoleManager.ROLE_ASSISTANT)) {
+                report.append("System assistant: this Android build doesn't offer the assistant role.\n");
+            } else if (roleManager.isRoleHeld(RoleManager.ROLE_ASSISTANT)) {
+                report.append("System assistant: Olivia is selected.\n");
+            } else {
+                report.append("System assistant: Olivia isn't selected yet.\n");
+            }
+        } else {
+            report.append("System assistant: Android 10 or later is required.\n");
+        }
+
+        boolean microphoneGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        report.append("Microphone permission: ")
+                .append(microphoneGranted ? "allowed" : "not granted").append('\n');
+
+        boolean notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                == PackageManager.PERMISSION_GRANTED;
+        NotificationManager notificationManager = getSystemService(NotificationManager.class);
+        boolean notificationsEnabled = notificationManager != null && notificationManager.areNotificationsEnabled();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && notificationManager != null) {
+            android.app.NotificationChannel wakeChannel =
+                    notificationManager.getNotificationChannel(OliviaBackgroundWakeService.CHANNEL_ID);
+            if (wakeChannel != null && wakeChannel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                notificationsEnabled = false;
+            }
+        }
+        report.append("Notifications: ")
+                .append(!notificationsGranted ? "permission not granted"
+                        : notificationsEnabled ? "enabled" : "disabled in Android settings")
+                .append('\n');
+
+        PowerManager powerManager = getSystemService(PowerManager.class);
+        if (powerManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            report.append("Battery optimization: ")
+                    .append(powerManager.isIgnoringBatteryOptimizations(getPackageName())
+                            ? "not restricted for Olivia"
+                            : "active; Android may limit background listening")
+                    .append('\n');
+        }
+        report.append("Background listener: ")
+                .append(preferences.getBoolean(PREF_BACKGROUND_WAKE_ENABLED, false)
+                        ? "requested on; check its notification to confirm it's still running."
+                        : "off").append("\n\n")
+                .append(getManufacturerSetupGuidance(manufacturer));
+
+        new AlertDialog.Builder(this)
+                .setTitle("Olivia on this device")
+                .setMessage(report.toString())
+                .setNegativeButton("Done", null)
+                .setNeutralButton("Set assistant", (dialog, which) -> requestAssistantRole())
+                .setPositiveButton("App & battery settings", (dialog, which) -> openOliviaAppSettings())
+                .show();
+    }
+
+    private String getManufacturerSetupGuidance(String manufacturer) {
+        String normalized = manufacturer.toLowerCase(Locale.ROOT);
+        if (normalized.contains("samsung")) {
+            return "Samsung tip: in App & battery settings, set Olivia's battery use to Unrestricted if available. Also check Battery > Background usage limits and keep Olivia out of Sleeping apps.";
+        }
+        if (normalized.contains("infinix") || normalized.contains("transsion")) {
+            return "Infinix tip: in App & battery settings, allow background activity. If your XOS version offers Auto-start or app launch controls, allow Olivia there too.";
+        }
+        return "Device tip: review Olivia's battery and background-activity options in App & battery settings. The names vary by Android version and manufacturer.";
+    }
+
+    private void openOliviaAppSettings() {
+        Intent settings = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName()));
+        launchExternal(settings, "Android couldn't open Olivia's app settings.");
     }
 
     private void promptToOpenAppOrWebsite() {
@@ -1065,10 +1157,14 @@ public final class MainActivity extends Activity {
         Intent service = new Intent(this, OliviaBackgroundWakeService.class)
                 .setAction(OliviaBackgroundWakeService.ACTION_START);
         try {
-            preferences.edit().putBoolean(PREF_BACKGROUND_WAKE_ENABLED, true).apply();
+            preferences.edit()
+                    .putBoolean(PREF_BACKGROUND_WAKE_ENABLED, true)
+                    .remove(PREF_BACKGROUND_WAKE_ERROR)
+                    .apply();
             startForegroundService(service);
             updateBackgroundWakeUi();
             status.setText("Starting background wake listening…");
+            main.postDelayed(this::reportBackgroundWakeErrorIfAny, 1200);
         } catch (IllegalStateException ex) {
             preferences.edit().putBoolean(PREF_BACKGROUND_WAKE_ENABLED, false).apply();
             updateBackgroundWakeUi();
@@ -1085,6 +1181,15 @@ public final class MainActivity extends Activity {
         if (preferences != null) {
             preferences.edit().putBoolean(PREF_BACKGROUND_WAKE_ENABLED, false).apply();
         }
+        updateBackgroundWakeUi();
+    }
+
+    private void reportBackgroundWakeErrorIfAny() {
+        if (preferences == null || status == null) return;
+        String error = preferences.getString(PREF_BACKGROUND_WAKE_ERROR, null);
+        if (error == null) return;
+        preferences.edit().remove(PREF_BACKGROUND_WAKE_ERROR).apply();
+        status.setText(error);
         updateBackgroundWakeUi();
     }
 
